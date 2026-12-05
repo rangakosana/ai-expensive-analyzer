@@ -45,16 +45,34 @@ export const DashboardPage = () => {
     setLoading(true);
     setError(null);
     try {
-      const [summaryRes, expensesRes, budgetRes] = await Promise.all([
+      const [summaryRes, expensesRes, budgetRes] = await Promise.allSettled([
         expenseService.getExpenseSummary(selectedMonth),
         expenseService.getExpenses({ month: selectedMonth }),
-        budgetService.getBudget().catch(() => ({ data: null })),
+        budgetService.getBudget(),
       ]);
-      setSummary(summaryRes.data);
-      setMonthExpenses(expensesRes.data || []);
-      setBudget(budgetRes?.data || null);
+
+      if (summaryRes.status === 'fulfilled') {
+        setSummary(summaryRes.value.data);
+      } else {
+        const msg =
+          summaryRes.reason?.response?.data?.error ||
+          summaryRes.reason?.message ||
+          'Failed to load dashboard summary.';
+        setError(msg);
+        toastError(msg);
+      }
+
+      if (expensesRes.status === 'fulfilled') {
+        setMonthExpenses(expensesRes.value.data || []);
+      } else {
+        console.warn('Could not load monthly expenses:', expensesRes.reason);
+      }
+
+      if (budgetRes.status === 'fulfilled') {
+        setBudget(budgetRes.value?.data || null);
+      }
     } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to load dashboard summary.';
+      const msg = err.response?.data?.error || err.message || 'Failed to load dashboard data.';
       setError(msg);
       toastError(msg);
     } finally {
@@ -359,6 +377,7 @@ export const DashboardPage = () => {
           expenses={displayedExpenses}
           loading={loading}
           onDelete={handleDeleteExpense}
+          onExpenseUpdated={fetchDashboardData}
           showActions={true}
           limit={selectedDate ? undefined : 6}
         />

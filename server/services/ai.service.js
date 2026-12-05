@@ -677,6 +677,7 @@ export const VALID_SCANNER_CATEGORIES = [
 ];
 
 const MONTH_MAP = {
+  // English
   jan: '01', january: '01',
   feb: '02', february: '02',
   mar: '03', march: '03',
@@ -689,17 +690,69 @@ const MONTH_MAP = {
   oct: '10', october: '10',
   nov: '11', november: '11',
   dec: '12', december: '12',
+  // Spanish
+  ene: '01', enero: '01',
+  febrero: '02',
+  marzo: '03',
+  abr: '04', abril: '04',
+  mayo: '05',
+  junio: '06',
+  julio: '07',
+  agosto: '08',
+  septiembre: '09',
+  octubre: '10',
+  noviembre: '11',
+  dic: '12', diciembre: '12',
+  // French
+  janv: '01', janvier: '01',
+  fevr: '02', fevrier: '02', 'févr': '02', 'février': '02',
+  mars: '03',
+  avril: '04',
+  juillet: '07',
+  aout: '08', 'août': '08',
+  decembre: '12', 'déc': '12', 'décembre': '12',
+  // German
+  januar: '01',
+  februar: '02',
+  maerz: '03', 'mär': '03', 'märz': '03',
+  okt: '10', oktober: '10',
+  dez: '12', dezember: '12',
 };
 
 /**
- * Robust date parser supporting YYYY-MM-DD, DD Month YYYY, DD Month, DD/MM/YYYY, etc.
- * Flags relative timestamps and obscured/missing dates as uncertain rather than guessing today's date.
+ * Validates that year, month, and day represent an actual valid calendar date.
+ * Handles leap years (e.g. Feb 29 in 2024 vs 2023) and variable month lengths (28-31 days).
+ */
+export const isValidCalendarDate = (year, month, day) => {
+  const y = parseInt(year, 10);
+  const m = parseInt(month, 10);
+  const d = parseInt(day, 10);
+  if (isNaN(y) || isNaN(m) || isNaN(d)) return false;
+  if (y < 1900 || y > 2100) return false;
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() + 1 === m &&
+    dt.getUTCDate() === d
+  );
+};
+
+/**
+ * Robust date parser supporting ISO, DD Mon YYYY, Mon DD YYYY, DD/MM/YYYY, MM/DD/YYYY, etc.
+ * Supports date-and-time combinations (e.g. "26/02/2024 12:38:32") by isolating the date part
+ * without allowing the time component to trigger false format warnings.
+ * Preserves the original raw value verbatim for transparency and debugging.
+ * Never silently defaults missing or ambiguous dates to today's date.
+ * Explicitly flags ambiguous dates, relative timestamps, and inferred years.
  */
 export const parseScannedDate = (rawDate, currentYear = 2026) => {
   if (!rawDate || typeof rawDate !== 'string') {
     return {
       date: '',
+      raw_date: '',
       is_date_confident: false,
+      date_status: 'unreadable',
       date_review_reason: 'Date unclear or not visible — please confirm',
     };
   }
@@ -708,7 +761,9 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
   if (!trimmed) {
     return {
       date: '',
+      raw_date: '',
       is_date_confident: false,
+      date_status: 'unreadable',
       date_review_reason: 'Date unclear or not visible — please confirm',
     };
   }
@@ -718,28 +773,81 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
   if (isRelative) {
     return {
       date: '',
+      raw_date: trimmed,
       is_date_confident: false,
+      date_status: 'relative',
       date_review_reason: `Relative timestamp ("${trimmed}") — please confirm exact transaction date`,
     };
   }
 
-  // 2. Strict ISO: YYYY-MM-DD
-  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  // 2. Isolate date component by safely stripping any trailing or leading clock time.
+  // Preserves original raw_date for transparency and auditability.
+  // Handles:
+  // - Trailing ISO time: T12:38:32 or T12:38:32.123Z or T12:38:32+05:30
+  // - Trailing time with space/comma/at/@: " 12:38:32", " 12:38:32 PM", ", 12:38 PM", " at 12:38", " 14:30:00 IST"
+  // - Leading time: "12:38:32 26/02/2024", "12:38 PM, 26/02/2024"
+  let datePart = trimmed
+    .replace(/T\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i, '')
+    .replace(/(?:[,\s]+(?:at|@)?[,\s]*|\s+)\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[aApP][mM])?(?:\s*(?:[A-Za-z]{2,4}|[+-]\d{2}:?\d{2}))?$/i, '')
+    .replace(/^\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:\s*[aApP][mM])?(?:[,\s]+(?:at|@)?[,\s]*|\s+)/i, '')
+    .trim();
+
+  if (!datePart) datePart = trimmed;
+
+  // 3. Strict ISO: YYYY-MM-DD
+  const isoMatch = datePart.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (isoMatch) {
     const y = parseInt(isoMatch[1], 10);
     const m = parseInt(isoMatch[2], 10);
     const d = parseInt(isoMatch[3], 10);
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+    if (isValidCalendarDate(y, m, d)) {
       return {
-        date: trimmed,
+        date: datePart,
+        raw_date: trimmed,
         is_date_confident: true,
+        date_status: 'extracted',
         date_review_reason: null,
+      };
+    } else {
+      return {
+        date: '',
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'unreadable',
+        date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
       };
     }
   }
 
-  // 3. Day Month Year (e.g. "16 Oct 2026", "16 October 2026", "16-Oct-2026", "16/Oct/2026", "16-October-2026")
-  const dmyMatch = trimmed.match(/^(\d{1,2})[\s/-]+([a-zA-Z]+)[\s/-]+(\d{2,4})$/);
+  // 4. ISO with slashes or dots: YYYY/MM/DD or YYYY.MM.DD
+  const isoSlashMatch = datePart.match(/^(\d{4})[/.](\d{1,2})[/.](\d{1,2})$/);
+  if (isoSlashMatch) {
+    const y = parseInt(isoSlashMatch[1], 10);
+    const m = parseInt(isoSlashMatch[2], 10);
+    const d = parseInt(isoSlashMatch[3], 10);
+    if (isValidCalendarDate(y, m, d)) {
+      const dayStr = String(d).padStart(2, '0');
+      const monthStr = String(m).padStart(2, '0');
+      return {
+        date: `${y}-${monthStr}-${dayStr}`,
+        raw_date: trimmed,
+        is_date_confident: true,
+        date_status: 'extracted',
+        date_review_reason: null,
+      };
+    } else {
+      return {
+        date: '',
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'unreadable',
+        date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+      };
+    }
+  }
+
+  // 5. Day Month Year with word month (e.g. "16 Oct 2026", "16 October 2026", "16-Oct-2026", "16/Oct/2026", "16-October-2026", "16-Oct-26")
+  const dmyMatch = datePart.match(/^(\d{1,2})[\s/-]+([a-zA-Z\u00C0-\u017F]+)[\s/-]+(\d{2,4})$/);
   if (dmyMatch) {
     const day = dmyMatch[1].padStart(2, '0');
     const monthKey = dmyMatch[2].toLowerCase();
@@ -747,16 +855,28 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
     if (year.length === 2) year = `20${year}`;
     const m = MONTH_MAP[monthKey];
     if (m) {
-      return {
-        date: `${year}-${m}-${day}`,
-        is_date_confident: true,
-        date_review_reason: null,
-      };
+      if (isValidCalendarDate(year, m, day)) {
+        return {
+          date: `${year}-${m}-${day}`,
+          raw_date: trimmed,
+          is_date_confident: true,
+          date_status: 'extracted',
+          date_review_reason: null,
+        };
+      } else {
+        return {
+          date: '',
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'unreadable',
+          date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+        };
+      }
     }
   }
 
-  // 4. Month Day Year (e.g. "Oct 16, 2026", "October 16 2026")
-  const mdyMatch = trimmed.match(/^([a-zA-Z]+)[\s/-]+(\d{1,2}),?[\s/-]+(\d{2,4})$/);
+  // 6. Month Day Year with word month (e.g. "Oct 16, 2026", "October 16 2026", "Oct-16-2026")
+  const mdyMatch = datePart.match(/^([a-zA-Z\u00C0-\u017F]+)[\s/-]+(\d{1,2}),?[\s/-]+(\d{2,4})$/);
   if (mdyMatch) {
     const monthKey = mdyMatch[1].toLowerCase();
     const day = mdyMatch[2].padStart(2, '0');
@@ -764,63 +884,187 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
     if (year.length === 2) year = `20${year}`;
     const m = MONTH_MAP[monthKey];
     if (m) {
-      return {
-        date: `${year}-${m}-${day}`,
-        is_date_confident: true,
-        date_review_reason: null,
-      };
+      if (isValidCalendarDate(year, m, day)) {
+        return {
+          date: `${year}-${m}-${day}`,
+          raw_date: trimmed,
+          is_date_confident: true,
+          date_status: 'extracted',
+          date_review_reason: null,
+        };
+      } else {
+        return {
+          date: '',
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'unreadable',
+          date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+        };
+      }
     }
   }
 
-  // 5. Day Month without year (e.g. "16 Oct", "16 October", "16-Oct", "16/Oct")
-  const dmNoYearMatch = trimmed.match(/^(\d{1,2})[\s/-]+([a-zA-Z]+)$/);
+  // 7. Day Month without year (e.g. "16 Oct", "16 October", "16-Oct", "16/Oct")
+  const dmNoYearMatch = datePart.match(/^(\d{1,2})[\s/-]+([a-zA-Z\u00C0-\u017F]+)$/);
   if (dmNoYearMatch) {
     const day = dmNoYearMatch[1].padStart(2, '0');
     const monthKey = dmNoYearMatch[2].toLowerCase();
     const m = MONTH_MAP[monthKey];
-    if (m) {
+    if (m && isValidCalendarDate(currentYear, m, day)) {
       return {
         date: `${currentYear}-${m}-${day}`,
-        is_date_confident: true,
-        date_review_reason: null,
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'inferred_year',
+        date_review_reason: `Year not visible on document — inferred ${currentYear}, please confirm`,
       };
     }
   }
 
-  // 6. Month Day without year (e.g. "Oct 16", "October 16")
-  const mdNoYearMatch = trimmed.match(/^([a-zA-Z]+)[\s/-]+(\d{1,2})$/);
+  // 8. Month Day without year (e.g. "Oct 16", "October 16")
+  const mdNoYearMatch = datePart.match(/^([a-zA-Z\u00C0-\u017F]+)[\s/-]+(\d{1,2})$/);
   if (mdNoYearMatch) {
     const monthKey = mdNoYearMatch[1].toLowerCase();
     const day = mdNoYearMatch[2].padStart(2, '0');
     const m = MONTH_MAP[monthKey];
-    if (m) {
+    if (m && isValidCalendarDate(currentYear, m, day)) {
       return {
         date: `${currentYear}-${m}-${day}`,
-        is_date_confident: true,
-        date_review_reason: null,
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'inferred_year',
+        date_review_reason: `Year not visible on document — inferred ${currentYear}, please confirm`,
       };
     }
   }
 
-  // 7. Numeric DD/MM/YYYY or DD-MM-YYYY (e.g. "16/10/2026", "16-10-2026", "16.10.2026")
-  const numMatch = trimmed.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
+  // 9. Numeric DD/MM/YYYY, MM/DD/YYYY, DD-MM-YYYY, DD.MM.YYYY
+  const numMatch = datePart.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/);
   if (numMatch) {
     let d = parseInt(numMatch[1], 10);
     let m = parseInt(numMatch[2], 10);
     let y = numMatch[3];
     if (y.length === 2) y = `20${y}`;
-    if (m > 12 && d <= 12) {
-      const temp = d;
-      d = m;
-      m = temp;
+
+    // Case 9A: Same day and month number (e.g. 05/05/2026 or 12/12/2024)
+    // Day and Month are identical -> Unambiguous in both DD/MM and MM/DD!
+    if (d === m && d >= 1 && d <= 12) {
+      if (isValidCalendarDate(y, m, d)) {
+        const dayStr = String(d).padStart(2, '0');
+        const monthStr = String(m).padStart(2, '0');
+        return {
+          date: `${y}-${monthStr}-${dayStr}`,
+          raw_date: trimmed,
+          is_date_confident: true,
+          date_status: 'extracted',
+          date_review_reason: null,
+        };
+      }
     }
-    if (m >= 1 && m <= 12 && d >= 1 && d <= 31) {
+
+    // Case 9B: d > 12 && m <= 12 -> Unambiguously DD/MM/YYYY (e.g. 26/02/2024)
+    if (d > 12 && m <= 12 && d <= 31) {
+      if (isValidCalendarDate(y, m, d)) {
+        const dayStr = String(d).padStart(2, '0');
+        const monthStr = String(m).padStart(2, '0');
+        return {
+          date: `${y}-${monthStr}-${dayStr}`,
+          raw_date: trimmed,
+          is_date_confident: true,
+          date_status: 'extracted',
+          date_review_reason: null,
+        };
+      } else {
+        return {
+          date: '',
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'unreadable',
+          date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+        };
+      }
+    }
+
+    // Case 9C: m > 12 && d <= 12 -> Unambiguously MM/DD/YYYY (e.g. 02/26/2024)
+    if (m > 12 && d <= 12 && m <= 31) {
+      if (isValidCalendarDate(y, d, m)) {
+        const dayStr = String(m).padStart(2, '0');
+        const monthStr = String(d).padStart(2, '0');
+        return {
+          date: `${y}-${monthStr}-${dayStr}`,
+          raw_date: trimmed,
+          is_date_confident: true,
+          date_status: 'extracted',
+          date_review_reason: null,
+        };
+      } else {
+        return {
+          date: '',
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'unreadable',
+          date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+        };
+      }
+    }
+
+    // Case 9D: Both numbers <= 12 and distinct -> Ambiguous (e.g. 03/04/2026 or 04/05/2026)
+    if (d <= 12 && m <= 12 && d >= 1 && m >= 1 && d !== m) {
       const dayStr = String(d).padStart(2, '0');
       const monthStr = String(m).padStart(2, '0');
       return {
         date: `${y}-${monthStr}-${dayStr}`,
-        is_date_confident: true,
-        date_review_reason: null,
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'ambiguous',
+        date_review_reason: `Date "${trimmed}" is ambiguous (${d}/${m} vs ${m}/${d}) — please confirm`,
+      };
+    }
+
+    // Case 9E: Invalid calendar numbers
+    return {
+      date: '',
+      raw_date: trimmed,
+      is_date_confident: false,
+      date_status: 'unreadable',
+      date_review_reason: `Invalid calendar date ("${trimmed}") — please confirm`,
+    };
+  }
+
+  // 10. Numeric without year (e.g. "16/10", "16-10", "04/05")
+  const numNoYearMatch = datePart.match(/^(\d{1,2})[/.-](\d{1,2})$/);
+  if (numNoYearMatch) {
+    const d = parseInt(numNoYearMatch[1], 10);
+    const m = parseInt(numNoYearMatch[2], 10);
+    if (d > 12 && m <= 12) {
+      if (isValidCalendarDate(currentYear, m, d)) {
+        return {
+          date: `${currentYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'inferred_year',
+          date_review_reason: `Year not visible on document — inferred ${currentYear}, please confirm`,
+        };
+      }
+    }
+    if (m > 12 && d <= 12) {
+      if (isValidCalendarDate(currentYear, d, m)) {
+        return {
+          date: `${currentYear}-${String(d).padStart(2, '0')}-${String(m).padStart(2, '0')}`,
+          raw_date: trimmed,
+          is_date_confident: false,
+          date_status: 'inferred_year',
+          date_review_reason: `Year not visible on document — inferred ${currentYear}, please confirm`,
+        };
+      }
+    }
+    if (d <= 12 && m <= 12 && d >= 1 && m >= 1) {
+      return {
+        date: `${currentYear}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`,
+        raw_date: trimmed,
+        is_date_confident: false,
+        date_status: 'ambiguous',
+        date_review_reason: `Date "${trimmed}" is ambiguous and missing year — please confirm`,
       };
     }
   }
@@ -828,8 +1072,146 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
   // Unrecognized string format
   return {
     date: '',
+    raw_date: trimmed,
     is_date_confident: false,
+    date_status: 'unreadable',
     date_review_reason: `Date format ("${trimmed}") unclear — please confirm`,
+  };
+};
+
+/**
+ * Robust currency and amount parser.
+ * Handles standard dot-decimals, European comma-decimals (e.g. 14,50 or 1.250,50),
+ * space thousands separators, and preserves foreign currency symbols without mislabeling as INR.
+ */
+export const parseScannedAmount = (rawInput, hintCurrency = 'INR') => {
+  if (rawInput === null || rawInput === undefined || rawInput === '') {
+    return {
+      amount: 0,
+      raw_amount: '',
+      currency: hintCurrency || 'INR',
+      is_amount_confident: false,
+      amount_review_reason: 'Amount not confidently detected',
+      currency_review_reason: null,
+    };
+  }
+
+  if (typeof rawInput === 'number' && !isNaN(rawInput)) {
+    const rounded = Math.round(rawInput * 100) / 100;
+    const isPositive = rounded > 0;
+    const curr = hintCurrency || 'INR';
+    const isForeign = curr !== 'INR';
+    return {
+      amount: isPositive ? rounded : 0,
+      raw_amount: String(rawInput),
+      currency: curr,
+      is_amount_confident: isPositive,
+      amount_review_reason: isPositive ? null : 'Amount not confidently detected',
+      currency_review_reason: isForeign
+        ? `Foreign currency (${curr}) detected — please verify amount in your account currency.`
+        : null,
+    };
+  }
+
+  const rawStr = String(rawInput).trim();
+  if (!rawStr) {
+    return {
+      amount: 0,
+      raw_amount: '',
+      currency: hintCurrency || 'INR',
+      is_amount_confident: false,
+      amount_review_reason: 'Amount not confidently detected',
+      currency_review_reason: null,
+    };
+  }
+
+  // 1. Detect Currency symbol or ISO code
+  let detectedCurrency = hintCurrency || 'INR';
+  if (/[$]|(?:usd)/i.test(rawStr)) {
+    detectedCurrency = 'USD';
+  } else if (/[€]|(?:eur)/i.test(rawStr)) {
+    detectedCurrency = 'EUR';
+  } else if (/[£]|(?:gbp)/i.test(rawStr)) {
+    detectedCurrency = 'GBP';
+  } else if (/[¥]|(?:jpy)/i.test(rawStr)) {
+    detectedCurrency = 'JPY';
+  } else if (/(?:aed|dhs|dh\b)/i.test(rawStr)) {
+    detectedCurrency = 'AED';
+  } else if (/(?:aud|a\$)/i.test(rawStr)) {
+    detectedCurrency = 'AUD';
+  } else if (/(?:cad|c\$)/i.test(rawStr)) {
+    detectedCurrency = 'CAD';
+  } else if (/(?:chf)/i.test(rawStr)) {
+    detectedCurrency = 'CHF';
+  } else if (/(?:sgd|s\$)/i.test(rawStr)) {
+    detectedCurrency = 'SGD';
+  } else if (/[₹]|(?:rs\.?|inr)/i.test(rawStr)) {
+    detectedCurrency = 'INR';
+  }
+
+  // 2. Clean numeric string
+  let numStr = rawStr
+    .replace(/[₹$€£¥]/g, '')
+    .replace(/\b(?:rs\.?|inr|usd|eur|gbp|jpy|aed|dhs|dh|aud|cad|chf|sgd)\b/gi, '')
+    .trim();
+
+  // Strip spaces between digits
+  numStr = numStr.replace(/(\d)\s+(\d)/g, '$1$2');
+
+  let cleanAmount = 0;
+
+  // Case A: Both '.' and ',' present
+  if (numStr.includes('.') && numStr.includes(',')) {
+    const lastDot = numStr.lastIndexOf('.');
+    const lastComma = numStr.lastIndexOf(',');
+    if (lastDot > lastComma) {
+      // 1,250.50 -> comma is thousands, dot is decimal
+      const normalized = numStr.replace(/,/g, '');
+      const match = normalized.match(/(?:^-)?\d+(?:\.\d+)?/);
+      if (match) cleanAmount = parseFloat(match[0]);
+    } else {
+      // 1.250,50 -> dot is thousands, comma is decimal
+      const normalized = numStr.replace(/\./g, '').replace(/,/g, '.');
+      const match = normalized.match(/(?:^-)?\d+(?:\.\d+)?/);
+      if (match) cleanAmount = parseFloat(match[0]);
+    }
+  }
+  // Case B: Only ',' present
+  else if (numStr.includes(',')) {
+    const parts = numStr.split(',');
+    // If exactly 1 comma and 2 digits after it (e.g. "14,50" or "125,99") -> decimal comma
+    if (parts.length === 2 && parts[1].length === 2) {
+      const normalized = parts[0] + '.' + parts[1];
+      const match = normalized.match(/(?:^-)?\d+(?:\.\d+)?/);
+      if (match) cleanAmount = parseFloat(match[0]);
+    } else {
+      // Thousands separator (e.g. 1,000 or 1,250,000)
+      const normalized = numStr.replace(/,/g, '');
+      const match = normalized.match(/(?:^-)?\d+(?:\.\d+)?/);
+      if (match) cleanAmount = parseFloat(match[0]);
+    }
+  }
+  // Case C: Standard dot or integer
+  else {
+    const match = numStr.match(/(?:^-)?\d+(?:\.\d+)?/);
+    if (match) {
+      cleanAmount = parseFloat(match[0]);
+    }
+  }
+
+  const rounded = !isNaN(cleanAmount) && cleanAmount > 0 ? Math.round(cleanAmount * 100) / 100 : 0;
+  const isConfident = rounded > 0;
+  const isForeign = detectedCurrency && detectedCurrency !== 'INR';
+
+  return {
+    amount: rounded,
+    raw_amount: rawStr,
+    currency: detectedCurrency,
+    is_amount_confident: isConfident,
+    amount_review_reason: isConfident ? null : 'Amount not confidently detected',
+    currency_review_reason: isForeign
+      ? `Foreign currency (${detectedCurrency}) detected — please verify amount in your account currency.`
+      : null,
   };
 };
 
@@ -838,6 +1220,7 @@ export const parseScannedDate = (rawDate, currentYear = 2026) => {
  * Handles single receipts, multi-transaction statement histories, legacy flat objects,
  * currency strings, missing fields, and partial extraction safely.
  * Never silently defaults missing or ambiguous dates to today's date.
+ * Preserves raw extracted strings when normalization fails.
  */
 export const normalizeScannedTransactions = (
   rawParsed,
@@ -847,13 +1230,20 @@ export const normalizeScannedTransactions = (
   if (!rawParsed || typeof rawParsed !== 'object') {
     return {
       is_valid_transaction: false,
+      document_type: 'unrelated',
+      payment_status: 'unknown',
+      detected_currency: 'INR',
       type: 'unrelated',
       transactions: [],
       transaction_count: 0,
       amount: 0,
+      raw_amount: '',
+      currency: 'INR',
       merchant: '',
+      raw_merchant: '',
       category: 'Miscellaneous',
       expense_date: '',
+      raw_date: '',
       notes: '',
       confidence: 'needs_review',
       is_ready: false,
@@ -872,149 +1262,248 @@ export const normalizeScannedTransactions = (
   }
 
   const currentYear = parseInt(todayStr.slice(0, 4), 10) || 2026;
+  const docType = rawParsed.document_type || rawParsed.type || (rawList.length > 1 ? 'statement_history' : 'single_receipt');
+  const paymentStatus = rawParsed.payment_status || 'paid';
+  const docCurrency = rawParsed.detected_currency || null;
 
   const normalizedTransactions = rawList
     .map((item) => {
       if (!item || typeof item !== 'object') return null;
 
-      // Clean amount: handles numbers or strings with currency symbols (₹, Rs., INR), commas, decimals
-      let cleanAmount = 0;
-      let hasValidAmount = false;
-      let amountReviewReason = null;
+      // 1. Amount & Currency Normalization
+      const rawAmountInput =
+        item.raw_amount !== undefined && item.raw_amount !== null && String(item.raw_amount).trim() !== ''
+          ? item.raw_amount
+          : item.amount;
+      const parsedAmount = parseScannedAmount(rawAmountInput, item.currency || docCurrency || 'INR');
 
-      if (typeof item.amount === 'number' && !isNaN(item.amount)) {
-        cleanAmount = item.amount > 0 ? Math.round(item.amount * 100) / 100 : 0;
-      } else if (typeof item.amount === 'string') {
-        const withoutCurrency = item.amount.replace(/^(?:rs\.?|inr|₹|\$)\s*/i, '');
-        const match = withoutCurrency.replace(/,/g, '').match(/(?:^-)?\d+(?:\.\d+)?/);
-        if (match) {
-          const parsed = parseFloat(match[0]);
-          if (!isNaN(parsed) && parsed > 0) {
-            cleanAmount = Math.round(parsed * 100) / 100;
-          }
-        }
-      }
-
-      hasValidAmount = cleanAmount > 0;
-      if (!hasValidAmount) {
-        amountReviewReason = 'Amount not confidently detected';
-      }
-
-      // Clean merchant / payee
-      let merchant = typeof item.merchant === 'string' ? item.merchant.trim() : '';
-      if (!merchant && typeof item.recipient === 'string') {
-        merchant = item.recipient.trim();
-      }
-      if (!merchant && typeof item.payee === 'string') {
-        merchant = item.payee.trim();
-      }
-      merchant = merchant.slice(0, 100);
-
+      // 2. Merchant / Payee Normalization
+      const rawMerchant = typeof item.raw_merchant === 'string' && item.raw_merchant.trim()
+        ? item.raw_merchant.trim()
+        : typeof item.merchant === 'string'
+        ? item.merchant.trim()
+        : typeof item.recipient === 'string'
+        ? item.recipient.trim()
+        : typeof item.payee === 'string'
+        ? item.payee.trim()
+        : '';
+      const cleanMerchant = typeof item.merchant === 'string' && item.merchant.trim()
+        ? item.merchant.trim().slice(0, 100)
+        : rawMerchant.slice(0, 100);
+      const merchant = cleanMerchant;
       const hasValidMerchant = merchant.length > 0;
       let merchantReviewReason = null;
       if (!hasValidMerchant) {
         merchantReviewReason = 'Merchant name needs review';
       }
 
-      // Clean category
+      // 3. Category Normalization with Multi-lingual Keywords
       let category = typeof item.category === 'string' ? item.category.trim() : '';
+      let categoryReviewReason = null;
       if (!VALID_SCANNER_CATEGORIES.includes(category)) {
-        const lowerCat = category.toLowerCase();
-        if (lowerCat.includes('food') || lowerCat.includes('dining') || lowerCat.includes('restaurant') || lowerCat.includes('cafe') || lowerCat.includes('swiggy') || lowerCat.includes('zomato')) {
+        const lowerCat = (category + ' ' + (item.category_hint || '') + ' ' + (item.line_items_summary || '') + ' ' + merchant).toLowerCase();
+        if (
+          lowerCat.includes('food') || lowerCat.includes('dining') || lowerCat.includes('restaurant') ||
+          lowerCat.includes('cafe') || lowerCat.includes('swiggy') || lowerCat.includes('zomato') ||
+          lowerCat.includes('bäckerei') || lowerCat.includes('lebensmittel') || lowerCat.includes('alimentación') ||
+          lowerCat.includes('comida') || lowerCat.includes('boulangerie') || lowerCat.includes('pizza') ||
+          lowerCat.includes('burger') || lowerCat.includes('coffee') || lowerCat.includes('tea') || lowerCat.includes('grocery')
+        ) {
           category = 'Food & Dining';
-        } else if (lowerCat.includes('transport') || lowerCat.includes('travel') || lowerCat.includes('fuel') || lowerCat.includes('petrol') || lowerCat.includes('cab') || lowerCat.includes('uber') || lowerCat.includes('ola')) {
+        } else if (
+          lowerCat.includes('transport') || lowerCat.includes('travel') || lowerCat.includes('fuel') ||
+          lowerCat.includes('petrol') || lowerCat.includes('gas') || lowerCat.includes('cab') ||
+          lowerCat.includes('uber') || lowerCat.includes('ola') || lowerCat.includes('metro') ||
+          lowerCat.includes('flight') || lowerCat.includes('train') || lowerCat.includes('ticket') ||
+          lowerCat.includes('bahn') || lowerCat.includes('fahrkarte') || lowerCat.includes('bus') ||
+          lowerCat.includes('transit') || lowerCat.includes('airline') || lowerCat.includes('boarding')
+        ) {
           category = 'Transportation';
-        } else if (lowerCat.includes('shop') || lowerCat.includes('store') || lowerCat.includes('mart') || lowerCat.includes('amazon') || lowerCat.includes('flipkart') || lowerCat.includes('clothing')) {
+        } else if (
+          lowerCat.includes('shop') || lowerCat.includes('store') || lowerCat.includes('mart') ||
+          lowerCat.includes('amazon') || lowerCat.includes('flipkart') || lowerCat.includes('clothing') ||
+          lowerCat.includes('retail') || lowerCat.includes('supermarkt') || lowerCat.includes('supermarket') ||
+          lowerCat.includes('tienda') || lowerCat.includes('boutique')
+        ) {
           category = 'Shopping';
-        } else if (lowerCat.includes('health') || lowerCat.includes('medical') || lowerCat.includes('pharma') || lowerCat.includes('doctor') || lowerCat.includes('hospital')) {
+        } else if (
+          lowerCat.includes('health') || lowerCat.includes('medical') || lowerCat.includes('pharma') ||
+          lowerCat.includes('doctor') || lowerCat.includes('hospital') || lowerCat.includes('clinic') ||
+          lowerCat.includes('apollo') || lowerCat.includes('apotheke') || lowerCat.includes('pharmacie')
+        ) {
           category = 'Healthcare';
-        } else if (lowerCat.includes('entertain') || lowerCat.includes('movie') || lowerCat.includes('game') || lowerCat.includes('netflix') || lowerCat.includes('ott')) {
+        } else if (
+          lowerCat.includes('entertain') || lowerCat.includes('movie') || lowerCat.includes('game') ||
+          lowerCat.includes('netflix') || lowerCat.includes('ott') || lowerCat.includes('cinema') ||
+          lowerCat.includes('kino') || lowerCat.includes('ticketmaster') || lowerCat.includes('concert')
+        ) {
           category = 'Entertainment';
-        } else if (lowerCat.includes('utilit') || lowerCat.includes('electric') || lowerCat.includes('water') || lowerCat.includes('gas') || lowerCat.includes('recharge') || lowerCat.includes('bill') || lowerCat.includes('broadband')) {
+        } else if (
+          lowerCat.includes('utilit') || lowerCat.includes('electric') || lowerCat.includes('water') ||
+          lowerCat.includes('gas') || lowerCat.includes('recharge') || lowerCat.includes('bill') ||
+          lowerCat.includes('broadband') || lowerCat.includes('phone') || lowerCat.includes('power') ||
+          lowerCat.includes('strom') || lowerCat.includes('wasser')
+        ) {
           category = 'Utilities';
-        } else if (lowerCat.includes('rent') || lowerCat.includes('housing') || lowerCat.includes('maintenance')) {
+        } else if (
+          lowerCat.includes('rent') || lowerCat.includes('housing') || lowerCat.includes('maintenance') ||
+          lowerCat.includes('miete') || lowerCat.includes('loyer')
+        ) {
           category = 'Housing';
-        } else if (lowerCat.includes('care') || lowerCat.includes('salon') || lowerCat.includes('fitness') || lowerCat.includes('gym')) {
+        } else if (
+          lowerCat.includes('care') || lowerCat.includes('salon') || lowerCat.includes('fitness') ||
+          lowerCat.includes('gym') || lowerCat.includes('spa') || lowerCat.includes('coiffeur')
+        ) {
           category = 'Personal Care';
         } else {
           category = 'Miscellaneous';
+          if (!category) {
+            categoryReviewReason = 'Category could not be confidently determined';
+          }
         }
       }
 
-      // Robust Date Extraction without Silent Defaulting
-      const rawDateInput = typeof item.expense_date === 'string'
+      // 4. Date Normalization without Silent Fallback
+      const rawDateInput = typeof item.raw_date === 'string'
+        ? item.raw_date
+        : typeof item.expense_date === 'string'
         ? item.expense_date
         : typeof item.date === 'string'
         ? item.date
         : '';
       const parsedDate = parseScannedDate(rawDateInput, currentYear);
 
-      // Notes & reference ID
+      // 5. Payment Status Check (e.g. unpaid invoice, estimate, quote)
+      const itemPaymentStatus = item.payment_status || paymentStatus;
+      let paymentReviewReason = null;
+      const isUnpaid = itemPaymentStatus === 'unpaid' || itemPaymentStatus === 'pending' || itemPaymentStatus === 'estimate' || itemPaymentStatus === 'quote';
+      if (isUnpaid) {
+        paymentReviewReason = 'Document appears to be an unpaid bill or estimate — please confirm if paid';
+      }
+
+      // 6. Notes, Reference ID & Financial Evidence
       const notes = typeof item.notes === 'string' ? item.notes.trim().slice(0, 255) : '';
       const referenceId = typeof item.reference_id === 'string' ? item.reference_id.trim().slice(0, 100) : '';
+      const subtotal = typeof item.subtotal === 'number' && !isNaN(item.subtotal) ? item.subtotal : null;
+      const tax = typeof item.tax === 'number' && !isNaN(item.tax) ? item.tax : null;
+      const lineItemsSummary = typeof item.line_items_summary === 'string' ? item.line_items_summary.trim() : '';
+      const lineItems = Array.isArray(item.line_items)
+        ? item.line_items
+            .filter((li) => li && typeof li === 'object' && li.description)
+            .map((li) => ({
+              description: String(li.description).trim(),
+              amount: typeof li.amount === 'number' && !isNaN(li.amount) ? li.amount : null,
+              quantity: typeof li.quantity === 'number' && !isNaN(li.quantity) ? li.quantity : null,
+              unit_price: typeof li.unit_price === 'number' && !isNaN(li.unit_price) ? li.unit_price : null,
+              category_hint: li.category_hint ? String(li.category_hint).trim() : null,
+            }))
+        : [];
 
-      // Determine confidence / readiness:
-      // A transaction is ONLY ready if amount > 0, merchant is non-empty, and date is confident & verified
-      const isComplete = hasValidAmount && hasValidMerchant && parsedDate.is_date_confident && Boolean(parsedDate.date);
-
+      // 7. Aggregate Review Reasons & Readiness Gate
       const reviewReasons = [];
-      if (amountReviewReason) reviewReasons.push(amountReviewReason);
+      if (parsedAmount.amount_review_reason) reviewReasons.push(parsedAmount.amount_review_reason);
+      if (parsedAmount.currency_review_reason) reviewReasons.push(parsedAmount.currency_review_reason);
       if (merchantReviewReason) reviewReasons.push(merchantReviewReason);
       if (parsedDate.date_review_reason) reviewReasons.push(parsedDate.date_review_reason);
+      if (paymentReviewReason) reviewReasons.push(paymentReviewReason);
+      if (categoryReviewReason) reviewReasons.push(categoryReviewReason);
+      if (item.uncertainty_note) reviewReasons.push(item.uncertainty_note);
+
+      // A transaction is ONLY ready if amount > 0, merchant is valid, date is confident, not unpaid, and no currency uncertainty
+      const isComplete =
+        parsedAmount.is_amount_confident &&
+        hasValidMerchant &&
+        parsedDate.is_date_confident &&
+        Boolean(parsedDate.date) &&
+        !parsedAmount.currency_review_reason &&
+        !isUnpaid;
 
       return {
-        amount: cleanAmount,
+        amount: parsedAmount.amount,
+        raw_amount: parsedAmount.raw_amount,
+        currency: parsedAmount.currency,
         merchant,
+        raw_merchant: rawMerchant,
         category,
-        expense_date: parsedDate.date, // Preserved or empty — never silently defaulted to todayStr
+        expense_date: parsedDate.date, // ISO date or '' (never silently defaulted to today)
+        raw_date: parsedDate.raw_date, // Preserved exact raw text!
+        date_status: parsedDate.date_status,
         notes,
         reference_id: referenceId,
+        subtotal,
+        tax,
+        line_items_summary: lineItemsSummary,
+        line_items: lineItems,
+        document_type: docType,
+        payment_status: itemPaymentStatus,
         confidence: isComplete ? 'high' : 'needs_review',
         is_ready: isComplete,
         is_date_confident: parsedDate.is_date_confident,
         date_review_reason: parsedDate.date_review_reason,
-        amount_review_reason: amountReviewReason,
+        amount_review_reason: parsedAmount.amount_review_reason,
         merchant_review_reason: merchantReviewReason,
+        currency_review_reason: parsedAmount.currency_review_reason,
+        payment_review_reason: paymentReviewReason,
         review_reasons: reviewReasons,
       };
     })
     .filter(Boolean);
 
   const isValidTransaction = rawParsed.is_valid_transaction !== false && normalizedTransactions.length > 0;
-  const detectedType = rawParsed.type || (normalizedTransactions.length > 1 ? 'statement_history' : 'single_receipt');
+  const detectedType = docType || (normalizedTransactions.length > 1 ? 'statement_history' : 'single_receipt');
 
   const primaryTx = normalizedTransactions[0] || {
     amount: 0,
+    raw_amount: '',
+    currency: 'INR',
     merchant: '',
+    raw_merchant: '',
     category: 'Miscellaneous',
     expense_date: '',
+    raw_date: '',
+    date_status: 'unreadable',
     notes: '',
     reference_id: '',
+    subtotal: null,
+    tax: null,
+    line_items_summary: '',
+    document_type: detectedType,
+    payment_status: paymentStatus,
     confidence: 'needs_review',
     is_ready: false,
     is_date_confident: false,
     date_review_reason: 'Date unclear or not visible — please confirm',
     amount_review_reason: 'Amount not confidently detected',
     merchant_review_reason: 'Merchant name needs review',
+    currency_review_reason: null,
+    payment_review_reason: null,
     review_reasons: ['Date unclear or not visible — please confirm'],
   };
 
   return {
     is_valid_transaction: isValidTransaction,
+    document_type: detectedType,
+    payment_status: paymentStatus,
+    detected_currency: docCurrency || primaryTx.currency || 'INR',
     type: detectedType,
     transactions: normalizedTransactions,
     transaction_count: normalizedTransactions.length,
     // Top-level aliases for backward compatibility:
     amount: primaryTx.amount,
+    raw_amount: primaryTx.raw_amount,
+    currency: primaryTx.currency,
     merchant: primaryTx.merchant,
+    raw_merchant: primaryTx.raw_merchant,
     category: primaryTx.category,
     expense_date: primaryTx.expense_date,
+    raw_date: primaryTx.raw_date,
     notes: primaryTx.notes,
     confidence: primaryTx.confidence,
     is_ready: primaryTx.is_ready,
     is_date_confident: primaryTx.is_date_confident,
     date_review_reason: primaryTx.date_review_reason,
     review_reasons: primaryTx.review_reasons,
+    model_used: model,
   };
 };
 
@@ -1107,7 +1596,7 @@ export const checkTransactionDuplicate = (item, allItems = [], existingExpenses 
 };
 
 /**
- * Extracts structured expense information from a payment screenshot or paper receipt using Gemini Vision
+ * Extracts structured expense information from any receipt, ticket, bill, or statement using Gemini Vision
  */
 export const extractExpenseFromReceiptImage = async ({ imageBase64, mimeType = 'image/jpeg' }) => {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -1123,56 +1612,100 @@ export const extractExpenseFromReceiptImage = async ({ imageBase64, mimeType = '
   const cleanBase64 = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
 
   const ai = new GoogleGenAI({ apiKey });
-  const candidateModels = ['gemini-3.5-flash-lite', 'gemini-3-flash-preview'];
+
+  // Model priority: allow override via GEMINI_SCANNER_MODEL or default to fast reliable vision models
+  const configuredModel = process.env.GEMINI_SCANNER_MODEL;
+  const candidateModels = [
+    ...(configuredModel ? [configuredModel] : []),
+    'gemini-2.5-flash',
+    'gemini-2.0-flash',
+    'gemini-1.5-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3-flash-preview',
+  ].filter((v, i, a) => a.indexOf(v) === i);
 
   const todayStr = new Date().toISOString().slice(0, 10);
 
-  const prompt = `You are an expert AI financial scanner specialized in UPI receipts and statement transaction histories (Google Pay, PhonePe, Paytm, CRED, BHIM, bank apps, and printed receipts/invoices).
+  const prompt = `You are an advanced document-understanding and expense-extraction AI.
+Your task is to accurately extract financial transactions from any receipt, bill, transport ticket, invoice, handwritten memo, digital payment screenshot, or transaction history.
 
-Carefully examine this image. It can be:
-1. A SINGLE TRANSACTION RECEIPT (e.g. "Paid to Swiggy ₹150", "Payment Successful").
-2. A TRANSACTION HISTORY / STATEMENT SCREENSHOT showing multiple individual payments/debits (e.g. a list of 2 to 10 payments).
+GENERAL DOCUMENT UNDERSTANDING:
+- Do NOT assume any specific merchant, language, layout, or country.
+- Support documents in ANY language and ANY currency (INR, USD, EUR, GBP, JPY, CAD, AUD, CHF, AED, SGD, etc.).
+- Support paper retail receipts, supermarket itemized chits, restaurant bills, boarding passes, train tickets, bus tickets, handwritten cash vouchers, utility bills, and payment app confirmations.
 
-TASK:
-Extract all visible paid expenses/debits into a JSON object matching this schema:
+PAYMENT STATUS & DOCUMENT TYPE:
+- Classify document_type as: "retail_receipt", "restaurant_bill", "transport_ticket", "invoice", "payment_confirmation", "statement_history", "handwritten_receipt", or "other".
+- Identify payment_status as: "paid" (completed payment), "unpaid" (bill/invoice due), "pending", "estimate", or "unknown".
+
+ACCURATE TOTALS VS SUPPORTING EVIDENCE:
+- Extract the FINAL TOTAL AMOUNT actually charged or paid.
+- Distinguish the final total from:
+  * Line item prices
+  * Subtotal (before taxes/discounts)
+  * Tax / VAT / GST / service charge
+  * Tip
+  * Cash tendered or change returned
+  * Account balances, credit limits, or loan balances
+  * Order numbers, ticket numbers, phone numbers, or dates formatted like numbers
+- If multiple items are listed under a single purchase (itemized receipt), treat this as ONE single transaction with the final bill total. Provide an itemized summary in "line_items_summary".
+- If the document is a STATEMENT OR TRANSACTION HISTORY listing MULTIPLE separate payments or debits, extract EACH individual debit as a separate item in "transactions".
+
+CURRENCY & DATES:
+- Detect the actual currency symbol or ISO code (e.g. INR ₹, USD $, EUR €, GBP £, JPY ¥, etc.). Do NOT assume INR unless indicated.
+- Extract the date EXACTLY as printed on the document in "raw_date" (e.g. "16 Oct", "12/04/2025", "Yesterday", "24.10.2026").
+- If the year is not printed, do NOT hallucinate a year.
+
+Output EXCLUSIVELY a JSON object matching this schema:
 {
   "is_valid_transaction": boolean,
-  "type": "single_receipt" | "statement_history" | "unrelated",
+  "document_type": string,
+  "payment_status": "paid" | "unpaid" | "pending" | "estimate" | "unknown",
+  "detected_currency": string,
   "transactions": [
     {
       "amount": number,
+      "raw_amount": string,
+      "currency": string,
       "merchant": string,
+      "raw_merchant": string,
       "category": string,
       "expense_date": string,
+      "raw_date": string,
+      "subtotal": number | null,
+      "tax": number | null,
+      "line_items_summary": string,
+      "line_items": [
+        {
+          "description": string,
+          "amount": number,
+          "quantity": number | null,
+          "unit_price": number | null,
+          "category_hint": string | null
+        }
+      ],
       "notes": string,
+      "reference_id": string,
       "confidence": "high" | "needs_review",
-      "reference_id": string
+      "uncertainty_note": string | null
     }
   ]
 }
 
-FIELD REQUIREMENTS:
-- "is_valid_transaction": true if at least one payment/expense/bill is visible; false if unrelated photo or completely unreadable.
-- "type": "single_receipt" if the image shows one payment confirmation; "statement_history" if it lists multiple payments; "unrelated" if not financial.
-- "amount": positive number paid in Indian Rupees (e.g. 150.00). Must be an actual payment/debit amount.
-- "merchant": clean store, recipient, or business name (e.g. "Swiggy", "Apollo Pharmacy", "Indian Oil", "DMart", "Zomato", "Uber", "Ramesh Kumar"). If unreadable or missing, provide empty string "".
-- "category": MUST be one of: "Food & Dining", "Transportation", "Shopping", "Entertainment", "Healthcare", "Utilities", "Housing", "Personal Care", "Miscellaneous".
-- "expense_date": extracted transaction date in "YYYY-MM-DD" format (e.g. "2026-10-16"). If only day and month are visible (e.g. "16 Oct", "19 Oct"), infer year 2026. If the date is obscured, unreadable, or missing, return empty string "". If a relative label is visible (e.g. "1 min ago", "Yesterday"), return that text. NEVER invent or assume today's date if not clearly visible.
-- "notes": brief context, payment mode, or purpose (e.g. "Google Pay payment to Swiggy", "Fuel payment").
-- "confidence": "high" if amount, merchant, and date are all clearly readable; "needs_review" if any critical field is blurry, uncertain, or missing.
-- "reference_id": UPI Ref ID, UTR number, or transaction ID if clearly visible, otherwise "".
-
-CRITICAL EXTRACTION RULES:
-- If the image contains a TRANSACTION HISTORY with multiple payments, extract EACH individual paid transaction as a separate object in "transactions". Do NOT combine them.
-- If the image contains a SINGLE payment receipt, return an array of exactly 1 item in "transactions".
-- Distinguish individual payments from monthly totals, summary figures, or account balances. IGNORE account balances, refunds/credits, or card limits.
-- Avoid interpreting transaction IDs, UTRs, balances, or monthly totals as expense amounts.
-- Do NOT invent or hallucinate missing information or today's date. If a date or merchant is cropped or obscured, return "" for that field so the user can review it.
-- Output ONLY the raw JSON object. No explanation, no markdown backticks.`;
+CATEGORY CHOICES:
+"Food & Dining", "Transportation", "Shopping", "Entertainment", "Healthcare", "Utilities", "Housing", "Personal Care", "Miscellaneous".`;
 
   let lastError = null;
+  const startTime = Date.now();
+  const MAX_TOTAL_TIMEOUT_MS = 18000; // Keep within frontend 20s timeout and Vercel limits
 
   for (const model of candidateModels) {
+    const elapsed = Date.now() - startTime;
+    const remainingTime = MAX_TOTAL_TIMEOUT_MS - elapsed;
+    if (remainingTime < 4000) break; // Not enough time left for another attempt
+
+    const perCallTimeout = Math.min(13000, remainingTime);
+
     try {
       const response = await callWithTimeout(
         ai.models.generateContent({
@@ -1195,17 +1728,25 @@ CRITICAL EXTRACTION RULES:
             responseMimeType: 'application/json',
           },
         }),
-        9000,
-        `Model ${model} timed out scanning image`
+        perCallTimeout,
+        `Model ${model} timed out scanning image after ${perCallTimeout}ms`
       );
 
       const replyText = response.text?.trim();
       if (replyText) {
-        const cleanedJson = replyText
-          .replace(/^```json\s*/i, '')
-          .replace(/^```\s*/i, '')
-          .replace(/```$/i, '')
-          .trim();
+        // Resilient JSON extraction: grab JSON between ``` or outermost braces
+        let cleanedJson = replyText;
+        const codeBlockMatch = replyText.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+        if (codeBlockMatch) {
+          cleanedJson = codeBlockMatch[1].trim();
+        } else {
+          const firstBrace = replyText.indexOf('{');
+          const lastBrace = replyText.lastIndexOf('}');
+          if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+            cleanedJson = replyText.slice(firstBrace, lastBrace + 1).trim();
+          }
+        }
+
         let parsed;
         try {
           parsed = JSON.parse(cleanedJson);
@@ -1230,5 +1771,8 @@ export default {
   chatWithFinancialAdvisor,
   extractExpenseFromReceiptImage,
   normalizeScannedTransactions,
+  parseScannedDate,
+  parseScannedAmount,
   checkTransactionDuplicate,
+  isValidCalendarDate,
 };

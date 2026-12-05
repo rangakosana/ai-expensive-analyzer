@@ -28,9 +28,11 @@ if (connectionString && !connectionString.includes('username:password@host')) {
   pool = new Pool({
     connectionString,
     ssl: isSSLRequired ? { rejectUnauthorized: false } : false,
-    max: 20,
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 15000,
+    max: 10,
+    idleTimeoutMillis: 60000,
+    connectionTimeoutMillis: 30000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
   });
 
   pool.on('error', (err) => {

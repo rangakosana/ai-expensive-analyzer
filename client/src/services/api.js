@@ -2,7 +2,7 @@ import axios from 'axios';
 
 const api = axios.create({
   baseURL: import.meta.env.VITE_API_URL || '/api',
-  timeout: 15000,
+  timeout: 30000,
   withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
@@ -126,6 +126,8 @@ export const expenseService = {
   createBatchExpenses: (expenses) => api.post('/expenses/batch', { expenses }),
   updateExpense: (id, expenseData) => api.put(`/expenses/${id}`, expenseData),
   deleteExpense: (id) => api.delete(`/expenses/${id}`),
+  splitExpense: (id, splits) => api.post(`/expenses/${id}/splits`, { splits }),
+  revertExpenseSplit: (id) => api.delete(`/expenses/${id}/splits`),
   scanReceipt: (data) => api.post('/expenses/scan-receipt', data, { timeout: 20000 }),
 };
 

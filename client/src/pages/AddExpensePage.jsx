@@ -19,19 +19,20 @@ import {
 import { expenseService } from '../services/api.js';
 import { useToast } from '../components/Toast.jsx';
 import { BatchReceiptScannerTable } from '../components/BatchReceiptScannerTable.jsx';
-import { checkTransactionDuplicate } from '../utils/scannerUtils.js';
+import { DuplicateWarningModal } from '../components/DuplicateWarningModal.jsx';
+import {
+  checkTransactionDuplicate,
+  validateScannerRow,
+  preprocessReceiptImage,
+  VALID_SCANNER_CATEGORIES,
+  isValidCalendarDate,
+  isDuplicateConflictError,
+  extractDuplicateDetails,
+  mapBatchDuplicateItem,
+  buildBatchPayload,
+} from '../utils/scannerUtils.js';
 
-const CATEGORIES = [
-  'Food & Dining',
-  'Transportation',
-  'Shopping',
-  'Entertainment',
-  'Healthcare',
-  'Personal Care',
-  'Utilities',
-  'Housing',
-  'Miscellaneous',
-];
+const CATEGORIES = VALID_SCANNER_CATEGORIES;
 
 export const AddExpensePage = () => {
   const [searchParams] = useSearchParams();
@@ -46,6 +47,19 @@ export const AddExpensePage = () => {
   const [isBatchSaving, setIsBatchSaving] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [existingExpenses, setExistingExpenses] = useState([]);
+
+  // Duplicate Warning Modal State
+  const [duplicateModalState, setDuplicateModalState] = useState({
+    isOpen: false,
+    itemId: null,
+    candidate: null,
+    reason: 'similar_transaction',
+    message: '',
+    existingExpense: null,
+    isBatch: false,
+    batchCount: 1,
+    isRetrying: false,
+  });
 
   const multiFileInputRef = useRef(null);
   const cameraInputRef = useRef(null);
@@ -90,17 +104,25 @@ export const AddExpensePage = () => {
     );
 
     try {
+      // Preprocess image (resize oversized images to <=1920px longest edge)
+      let processedFile = nextItem.file;
+      try {
+        processedFile = await preprocessReceiptImage(nextItem.file);
+      } catch (e) {
+        console.warn('Image preprocessing failed, using original file:', e);
+      }
+
       // Convert file to Base64
       const base64Data = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(reader.result);
         reader.onerror = reject;
-        reader.readAsDataURL(nextItem.file);
+        reader.readAsDataURL(processedFile);
       });
 
       const response = await expenseService.scanReceipt({
         image: base64Data,
-        mimeType: nextItem.file.type || 'image/jpeg',
+        mimeType: processedFile.type || 'image/jpeg',
       });
 
       const data = response.data?.data;
@@ -122,11 +144,28 @@ export const AddExpensePage = () => {
                   confidence: 'needs_review',
                   is_ready: false,
                   expense_date: '',
-                  date_review_reason: 'Date unclear or not visible — please confirm',
+                  raw_date: '',
+                  date_status: 'unreadable',
+                  is_date_confirmed: false,
+                  date_review_reason: 'Date not found — enter transaction date',
+                  amount: '',
+                  raw_amount: '',
+                  is_amount_confirmed: false,
+                  amount_review_reason: 'Amount could not be read — enter the amount manually',
+                  merchant: '',
+                  raw_merchant: '',
+                  is_merchant_confirmed: false,
+                  merchant_review_reason: 'Merchant name is uncertain — review extracted text',
+                  category: 'Miscellaneous',
+                  is_category_confirmed: false,
+                  currency: 'INR',
+                  is_currency_confirmed: true,
+                  payment_status: 'paid',
+                  is_payment_confirmed: true,
                   error:
                     data?.is_valid_transaction === false
                       ? 'No clear payment details detected in this image.'
-                      : 'Could not extract details automatically.',
+                      : 'Could not extract details automatically. You can enter details manually.',
                 }
               : it
           )
@@ -135,30 +174,74 @@ export const AddExpensePage = () => {
         // Exactly 1 transaction extracted (standard single receipt)
         const tx = extractedList[0];
         const numAmount = parseFloat(tx.amount);
-        const hasValidDate = Boolean(tx.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(tx.expense_date) && tx.is_date_confident !== false);
-        const hasValidMerchant = Boolean(tx.merchant?.trim());
         const hasValidAmount = !isNaN(numAmount) && numAmount > 0;
-        const isReady = hasValidAmount && hasValidMerchant && hasValidDate;
+        const rawAmt = tx.raw_amount ? String(tx.raw_amount) : (hasValidAmount ? String(tx.amount) : '');
+        const amountStr = hasValidAmount ? String(tx.amount) : '';
+
+        const merchantStr = tx.merchant ? String(tx.merchant).trim() : '';
+        const rawMerchantStr = tx.raw_merchant ? String(tx.raw_merchant).trim() : merchantStr;
+        const hasMerchant = Boolean(merchantStr);
+
+        const categoryVal = CATEGORIES.includes(tx.category) ? tx.category : 'Miscellaneous';
+        const isCatConfirmed = Boolean(tx.category && CATEGORIES.includes(tx.category) && tx.category !== 'Miscellaneous');
+
+        const dateVal = tx.expense_date || '';
+        const rawDateVal = tx.raw_date || '';
+        const dateStatus = tx.date_status || (dateVal ? 'extracted' : 'unreadable');
+        const isDateConfident = tx.is_date_confident !== false && Boolean(dateVal) && dateStatus === 'extracted';
+
+        const curr = tx.currency || 'INR';
+        const isCurrSafe = curr === 'INR';
+
+        const payStatus = tx.payment_status || 'paid';
+        const isPayConfirmed = payStatus === 'paid';
+
+        const candidateItem = {
+          amount: amountStr,
+          raw_amount: rawAmt,
+          is_amount_confirmed: hasValidAmount && !tx.amount_review_reason,
+          amount_review_reason: tx.amount_review_reason || (hasValidAmount ? null : 'Amount could not be read — enter the amount manually'),
+          currency: curr,
+          currency_review_reason: tx.currency_review_reason || (isCurrSafe ? null : `Foreign currency (${curr}) detected — this application stores amounts in INR without a currency field`),
+          is_currency_confirmed: isCurrSafe,
+          merchant: merchantStr,
+          raw_merchant: rawMerchantStr,
+          is_merchant_confirmed: hasMerchant && !tx.merchant_review_reason,
+          merchant_review_reason: tx.merchant_review_reason || (hasMerchant ? null : 'Merchant name is uncertain — review the extracted text'),
+          category: categoryVal,
+          is_category_confirmed: isCatConfirmed,
+          category_review_reason: isCatConfirmed ? null : 'Category could not be confidently determined — please confirm',
+          expense_date: dateVal,
+          raw_date: rawDateVal,
+          date_status: dateStatus,
+          is_date_confident: isDateConfident,
+          is_date_confirmed: isDateConfident,
+          date_review_reason: tx.date_review_reason || (dateVal ? null : 'Date not found — enter the transaction date'),
+          payment_status: payStatus,
+          is_payment_confirmed: isPayConfirmed,
+          payment_review_reason: tx.payment_review_reason || (isPayConfirmed ? null : `Payment status is ${payStatus} — confirm the transaction before recording it as an expense`),
+          subtotal: tx.subtotal ?? null,
+          tax: tx.tax ?? null,
+          line_items_summary: tx.line_items_summary || '',
+          line_items: Array.isArray(tx.line_items) ? tx.line_items : [],
+          receipt_image: base64Data,
+          reference_id: tx.reference_id || '',
+          notes: tx.notes || '',
+          document_type: tx.document_type || data?.document_type || 'single_receipt',
+          confidence: tx.confidence || 'needs_review',
+        };
+
+        const validation = validateScannerRow(candidateItem);
 
         setBatchItems((prev) =>
           prev.map((it) =>
             it.id === nextItem.id
               ? {
                   ...it,
-                  status: isReady ? 'ready' : 'needs_review',
-                  amount: tx.amount ? String(tx.amount) : '',
-                  merchant: tx.merchant || '',
-                  category: CATEGORIES.includes(tx.category) ? tx.category : 'Food & Dining',
-                  expense_date: tx.expense_date || '',
-                  notes: tx.notes || '',
-                  reference_id: tx.reference_id || '',
-                  confidence: tx.confidence || (isReady ? 'high' : 'needs_review'),
-                  is_ready: isReady,
-                  is_date_confident: tx.is_date_confident ?? hasValidDate,
-                  date_review_reason: tx.date_review_reason || (hasValidDate ? null : 'Date unclear — please confirm'),
-                  amount_review_reason: tx.amount_review_reason || (hasValidAmount ? null : 'Amount not confidently detected'),
-                  merchant_review_reason: tx.merchant_review_reason || (hasValidMerchant ? null : 'Merchant name needs review'),
-                  error: isReady ? '' : 'Please verify highlighted fields before saving',
+                  ...candidateItem,
+                  status: validation.isReady ? 'ready' : 'needs_review',
+                  is_ready: validation.isReady,
+                  error: validation.isReady ? '' : (validation.reasons[0] || 'Please verify highlighted fields before saving'),
                   flashSuccess: true,
                   isMultiExtract: false,
                   itemIndex: 1,
@@ -168,14 +251,68 @@ export const AddExpensePage = () => {
           )
         );
       } else {
-        // Multiple transactions extracted from a transaction-history screenshot!
+        // Multiple transactions extracted from a statement or multi-receipt image!
         const totalCount = extractedList.length;
         const newRows = extractedList.map((tx, idx) => {
           const numAmount = parseFloat(tx.amount);
-          const hasValidDate = Boolean(tx.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(tx.expense_date) && tx.is_date_confident !== false);
-          const hasValidMerchant = Boolean(tx.merchant?.trim());
           const hasValidAmount = !isNaN(numAmount) && numAmount > 0;
-          const isReady = hasValidAmount && hasValidMerchant && hasValidDate;
+          const rawAmt = tx.raw_amount ? String(tx.raw_amount) : (hasValidAmount ? String(tx.amount) : '');
+          const amountStr = hasValidAmount ? String(tx.amount) : '';
+
+          const merchantStr = tx.merchant ? String(tx.merchant).trim() : '';
+          const rawMerchantStr = tx.raw_merchant ? String(tx.raw_merchant).trim() : merchantStr;
+          const hasMerchant = Boolean(merchantStr);
+
+          const categoryVal = CATEGORIES.includes(tx.category) ? tx.category : 'Miscellaneous';
+          const isCatConfirmed = Boolean(tx.category && CATEGORIES.includes(tx.category) && tx.category !== 'Miscellaneous');
+
+          const dateVal = tx.expense_date || '';
+          const rawDateVal = tx.raw_date || '';
+          const dateStatus = tx.date_status || (dateVal ? 'extracted' : 'unreadable');
+          const isDateConfident = tx.is_date_confident !== false && Boolean(dateVal) && dateStatus === 'extracted';
+
+          const curr = tx.currency || 'INR';
+          const isCurrSafe = curr === 'INR';
+
+          const payStatus = tx.payment_status || 'paid';
+          const isPayConfirmed = payStatus === 'paid';
+
+          const candidateItem = {
+            amount: amountStr,
+            raw_amount: rawAmt,
+            is_amount_confirmed: hasValidAmount && !tx.amount_review_reason,
+            amount_review_reason: tx.amount_review_reason || (hasValidAmount ? null : 'Amount could not be read — enter the amount manually'),
+            currency: curr,
+            currency_review_reason: tx.currency_review_reason || (isCurrSafe ? null : `Foreign currency (${curr}) detected — this application stores amounts in INR without a currency field`),
+            is_currency_confirmed: isCurrSafe,
+            merchant: merchantStr,
+            raw_merchant: rawMerchantStr,
+            is_merchant_confirmed: hasMerchant && !tx.merchant_review_reason,
+            merchant_review_reason: tx.merchant_review_reason || (hasMerchant ? null : 'Merchant name is uncertain — review the extracted text'),
+            category: categoryVal,
+            is_category_confirmed: isCatConfirmed,
+            category_review_reason: isCatConfirmed ? null : 'Category could not be confidently determined — please confirm',
+            expense_date: dateVal,
+            raw_date: rawDateVal,
+            date_status: dateStatus,
+            is_date_confident: isDateConfident,
+            is_date_confirmed: isDateConfident,
+            date_review_reason: tx.date_review_reason || (dateVal ? null : 'Date not found — enter the transaction date'),
+            payment_status: payStatus,
+            is_payment_confirmed: isPayConfirmed,
+            payment_review_reason: tx.payment_review_reason || (isPayConfirmed ? null : `Payment status is ${payStatus} — confirm the transaction before recording it as an expense`),
+            subtotal: tx.subtotal ?? null,
+            tax: tx.tax ?? null,
+            line_items_summary: tx.line_items_summary || '',
+            line_items: Array.isArray(tx.line_items) ? tx.line_items : [],
+            receipt_image: base64Data,
+            reference_id: tx.reference_id || '',
+            notes: tx.notes || '',
+            document_type: tx.document_type || data?.document_type || 'statement_history',
+            confidence: tx.confidence || 'needs_review',
+          };
+
+          const validation = validateScannerRow(candidateItem);
 
           return {
             id: `tx_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
@@ -183,20 +320,10 @@ export const AddExpensePage = () => {
             file: nextItem.file,
             fileName: nextItem.fileName,
             preview: nextItem.preview,
-            status: isReady ? 'ready' : 'needs_review',
-            amount: tx.amount ? String(tx.amount) : '',
-            merchant: tx.merchant || '',
-            category: CATEGORIES.includes(tx.category) ? tx.category : 'Food & Dining',
-            expense_date: tx.expense_date || '',
-            notes: tx.notes || '',
-            reference_id: tx.reference_id || '',
-            confidence: tx.confidence || (isReady ? 'high' : 'needs_review'),
-            is_ready: isReady,
-            is_date_confident: tx.is_date_confident ?? hasValidDate,
-            date_review_reason: tx.date_review_reason || (hasValidDate ? null : 'Date unclear — please confirm'),
-            amount_review_reason: tx.amount_review_reason || (hasValidAmount ? null : 'Amount not confidently detected'),
-            merchant_review_reason: tx.merchant_review_reason || (hasValidMerchant ? null : 'Merchant name needs review'),
-            error: isReady ? '' : 'Please verify highlighted fields before saving',
+            ...candidateItem,
+            status: validation.isReady ? 'ready' : 'needs_review',
+            is_ready: validation.isReady,
+            error: validation.isReady ? '' : (validation.reasons[0] || 'Please verify highlighted fields before saving'),
             saving: false,
             saved: false,
             flashSuccess: true,
@@ -228,7 +355,25 @@ export const AddExpensePage = () => {
                 error: err.response?.data?.error || 'Scan failed. You can enter details manually.',
                 confidence: 'needs_review',
                 is_ready: false,
-                expense_date: todayStr,
+                amount: '',
+                raw_amount: '',
+                is_amount_confirmed: false,
+                amount_review_reason: 'Amount could not be read — enter the amount manually',
+                merchant: '',
+                raw_merchant: '',
+                is_merchant_confirmed: false,
+                merchant_review_reason: 'Merchant name is uncertain — review and enter merchant',
+                category: 'Miscellaneous',
+                is_category_confirmed: false,
+                expense_date: '',
+                raw_date: '',
+                date_status: 'unreadable',
+                is_date_confirmed: false,
+                date_review_reason: 'Date not found — enter the transaction date',
+                currency: 'INR',
+                is_currency_confirmed: true,
+                payment_status: 'paid',
+                is_payment_confirmed: true,
               }
             : it
         )
@@ -240,7 +385,7 @@ export const AddExpensePage = () => {
         processNextInQueue();
       }, 150);
     }
-  }, [todayStr, success]);
+  }, [success]);
 
   // Add files to queue (supports single image or multiple images uniformly)
   const addFilesToBatch = useCallback(
@@ -266,9 +411,20 @@ export const AddExpensePage = () => {
           preview: URL.createObjectURL(file),
           status: 'queued',
           amount: '',
+          raw_amount: '',
+          currency: 'INR',
+          is_currency_confirmed: true,
           merchant: '',
-          category: 'Food & Dining',
-          expense_date: todayStr,
+          raw_merchant: '',
+          is_merchant_confirmed: false,
+          category: 'Miscellaneous',
+          is_category_confirmed: false,
+          expense_date: '',
+          raw_date: '',
+          date_status: 'unreadable',
+          is_date_confirmed: false,
+          payment_status: 'paid',
+          is_payment_confirmed: true,
           notes: '',
           reference_id: '',
           confidence: 'high',
@@ -292,7 +448,7 @@ export const AddExpensePage = () => {
         processNextInQueue();
       }, 60);
     },
-    [todayStr, toastError, success, processNextInQueue]
+    [toastError, success, processNextInQueue]
   );
 
   // Add manual entry row without an image
@@ -305,14 +461,25 @@ export const AddExpensePage = () => {
       preview: null,
       status: 'needs_review',
       amount: '',
+      raw_amount: '',
+      currency: 'INR',
+      is_currency_confirmed: true,
       merchant: '',
+      raw_merchant: '',
+      is_merchant_confirmed: false,
       category: 'Food & Dining',
+      is_category_confirmed: true,
       expense_date: todayStr,
+      raw_date: todayStr,
+      date_status: 'extracted',
+      is_date_confirmed: true,
+      payment_status: 'paid',
+      is_payment_confirmed: true,
       notes: '',
       reference_id: '',
       confidence: 'high',
       is_ready: false,
-      error: '',
+      error: 'Please enter merchant and amount',
       saving: false,
       saved: false,
       flashSuccess: true,
@@ -369,38 +536,105 @@ export const AddExpensePage = () => {
         if (it.id !== id) return it;
         const updated = { ...it, ...fields };
 
-        // Recompute readiness dynamically
-        const amt = parseFloat(updated.amount);
-        const hasValidAmount = !isNaN(amt) && amt > 0;
-        const hasMerchant = Boolean(updated.merchant?.trim());
-        const hasValidDate = Boolean(updated.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(updated.expense_date));
-
-        if (hasValidDate) {
-          updated.date_review_reason = null;
-          updated.is_date_confident = true;
-        } else {
-          updated.date_review_reason = 'Date unclear — please confirm';
-          updated.is_date_confident = false;
+        // 1. Resolve date confirmation if date was updated
+        if (fields.expense_date !== undefined) {
+          const isoParts = fields.expense_date ? fields.expense_date.match(/^(\d{4})-(\d{2})-(\d{2})$/) : null;
+          const isValidDate = isoParts ? isValidCalendarDate(isoParts[1], isoParts[2], isoParts[3]) : false;
+          if (isValidDate) {
+            updated.is_date_confirmed = true;
+            updated.date_status = 'confirmed';
+            updated.date_review_reason = null;
+          } else {
+            updated.is_date_confirmed = false;
+            updated.date_status = 'unreadable';
+            updated.date_review_reason = 'A valid calendar date (YYYY-MM-DD) is required';
+          }
+        }
+        if (fields.is_date_confirmed !== undefined) {
+          updated.is_date_confirmed = fields.is_date_confirmed;
+          if (fields.is_date_confirmed) {
+            updated.date_status = 'confirmed';
+            updated.date_review_reason = null;
+          }
         }
 
-        if (hasValidAmount) {
-          updated.amount_review_reason = null;
-        } else {
-          updated.amount_review_reason = 'Amount not confidently detected';
+        // 2. Resolve amount confirmation
+        if (fields.amount !== undefined) {
+          const num = parseFloat(fields.amount);
+          if (!isNaN(num) && num > 0) {
+            updated.is_amount_confirmed = true;
+            updated.amount_review_reason = null;
+          } else {
+            updated.is_amount_confirmed = false;
+            updated.amount_review_reason = 'Amount must be greater than zero';
+          }
+        }
+        if (fields.is_amount_confirmed !== undefined) {
+          updated.is_amount_confirmed = fields.is_amount_confirmed;
+          if (fields.is_amount_confirmed) {
+            updated.amount_review_reason = null;
+          }
         }
 
-        if (hasMerchant) {
-          updated.merchant_review_reason = null;
-        } else {
-          updated.merchant_review_reason = 'Merchant name needs review';
+        // 3. Resolve merchant confirmation
+        if (fields.merchant !== undefined) {
+          if (fields.merchant && fields.merchant.trim()) {
+            updated.is_merchant_confirmed = true;
+            updated.merchant_review_reason = null;
+          } else {
+            updated.is_merchant_confirmed = false;
+            updated.merchant_review_reason = 'Merchant name is required';
+          }
         }
 
-        const isReady = hasValidAmount && hasMerchant && hasValidDate;
-        updated.is_ready = isReady;
+        // 4. Resolve category confirmation
+        if (fields.category !== undefined) {
+          updated.is_category_confirmed = true;
+          updated.category_review_reason = null;
+        }
+
+        // 5. Resolve currency confirmation
+        if (fields.currency !== undefined) {
+          if (fields.currency === 'INR') {
+            updated.is_currency_confirmed = true;
+            updated.currency_review_reason = null;
+          } else {
+            updated.is_currency_confirmed = false;
+            updated.currency_review_reason = `Foreign currency (${fields.currency}) detected — foreign expenses cannot safely be recorded as INR without explicit currency conversion.`;
+          }
+        }
+
+        // 6. Resolve payment status confirmation
+        if (fields.payment_status !== undefined) {
+          if (fields.payment_status === 'paid') {
+            updated.is_payment_confirmed = true;
+            updated.payment_review_reason = null;
+          } else {
+            updated.is_payment_confirmed = false;
+            updated.payment_review_reason = `Document status is ${fields.payment_status} — confirm payment before recording as expense.`;
+          }
+        }
+
+        // Clear stale duplicate warnings if key fields are edited
+        if (
+          fields.merchant !== undefined ||
+          fields.amount !== undefined ||
+          fields.expense_date !== undefined ||
+          fields.reference_id !== undefined
+        ) {
+          if (it.duplicateError) {
+            updated.duplicateError = null;
+            updated.allow_duplicate = false;
+          }
+        }
+
+        // Recompute readiness dynamically using strict validator
+        const validation = validateScannerRow(updated);
+        updated.is_ready = validation.isReady;
 
         if (updated.status !== 'queued' && updated.status !== 'scanning' && !updated.saved) {
-          updated.status = isReady ? 'ready' : 'needs_review';
-          updated.error = isReady ? '' : 'Please verify highlighted fields before saving';
+          updated.status = validation.isReady ? 'ready' : 'needs_review';
+          updated.error = validation.isReady ? '' : (validation.reasons[0] || 'Please verify highlighted fields before saving');
         }
 
         return updated;
@@ -414,64 +648,125 @@ export const AddExpensePage = () => {
   };
 
   // Save single row item
-  const handleSaveSingleItem = async (itemId) => {
+  const handleSaveSingleItem = async (itemId, options = {}) => {
     const item = batchItems.find((it) => it.id === itemId);
     if (!item || item.saved) return;
 
+    const validation = validateScannerRow(item);
+    if (!validation.isReady) {
+      toastError(validation.reasons[0] || 'Please resolve all highlighted fields before saving.');
+      return;
+    }
+
     const numericAmount = parseFloat(item.amount);
-    if (isNaN(numericAmount) || numericAmount <= 0) {
-      toastError(`Please enter a valid amount for ${item.merchant || 'this expense'}.`);
-      return;
-    }
-    if (!item.merchant?.trim()) {
-      toastError('Merchant name is required.');
-      return;
-    }
-    if (!item.expense_date || !/^\d{4}-\d{2}-\d{2}$/.test(item.expense_date)) {
-      toastError('A valid expense date (YYYY-MM-DD) is required.');
-      return;
-    }
+    const allowDuplicate = options.allow_duplicate ?? item.allow_duplicate ?? false;
 
     setBatchItems((prev) =>
       prev.map((it) => (it.id === itemId ? { ...it, saving: true } : it))
     );
 
+    if (duplicateModalState.isOpen && duplicateModalState.itemId === itemId) {
+      setDuplicateModalState((prev) => ({ ...prev, isRetrying: true }));
+    }
+
     try {
+      const receiptData = {
+        subtotal: item.subtotal ?? null,
+        tax: item.tax ?? null,
+        line_items_summary: item.line_items_summary || '',
+        line_items: item.line_items || [],
+        reference_id: item.reference_id || '',
+        raw_merchant: item.raw_merchant || item.merchant,
+        raw_amount: item.raw_amount || item.amount,
+        raw_date: item.raw_date || item.expense_date,
+        currency: item.currency || 'INR',
+        document_type: item.document_type || 'single_receipt',
+        payment_status: item.payment_status || 'paid',
+      };
+
       await expenseService.createExpense({
         amount: numericAmount,
         merchant: item.merchant.trim(),
-        category: item.category || 'Food & Dining',
+        category: item.category,
         expense_date: item.expense_date,
         notes: item.notes?.trim() || undefined,
+        currency: item.currency || 'INR',
+        payment_status: item.payment_status || 'paid',
+        receipt_image: item.receipt_image || item.preview || null,
+        receipt_data: receiptData,
+        allow_duplicate: allowDuplicate,
       });
 
       setBatchItems((prev) =>
         prev.map((it) =>
           it.id === itemId
-            ? { ...it, saving: false, saved: true, status: 'saved', error: '' }
+            ? {
+                ...it,
+                saving: false,
+                saved: true,
+                status: 'saved',
+                error: '',
+                duplicateError: null,
+                allow_duplicate: allowDuplicate,
+              }
             : it
         )
       );
+
+      setDuplicateModalState((prev) => ({ ...prev, isOpen: false, isRetrying: false }));
       success(`Saved ₹${numericAmount.toLocaleString('en-IN')} at ${item.merchant}!`);
     } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to save expense.';
-      toastError(msg);
-      setBatchItems((prev) =>
-        prev.map((it) => (it.id === itemId ? { ...it, saving: false } : it))
-      );
+      if (isDuplicateConflictError(err)) {
+        const dupDetails = extractDuplicateDetails(err);
+        const reason = dupDetails?.reason || 'similar_transaction';
+        const message = dupDetails?.message || 'Possible duplicate expense detected.';
+        const existingExpense = dupDetails?.existing_expense || null;
+
+        // Attach structured duplicate error to the item so it is highlighted in the UI
+        setBatchItems((prev) =>
+          prev.map((it) =>
+            it.id === itemId
+              ? {
+                  ...it,
+                  saving: false,
+                  duplicateError: { reason, message, existing_expense: existingExpense },
+                }
+              : it
+          )
+        );
+
+        // Open accessible Duplicate Confirmation Modal
+        setDuplicateModalState({
+          isOpen: true,
+          itemId: item.id,
+          candidate: item,
+          reason,
+          message,
+          existingExpense,
+          isBatch: false,
+          batchCount: 1,
+          isRetrying: false,
+        });
+      } else {
+        const msg =
+          err.response?.data?.error ||
+          err.response?.data?.details?.[0]?.message ||
+          'Failed to save expense. Please check your connection and try again.';
+        toastError(msg);
+
+        setBatchItems((prev) =>
+          prev.map((it) => (it.id === itemId ? { ...it, saving: false } : it))
+        );
+
+        setDuplicateModalState((prev) => ({ ...prev, isRetrying: false }));
+      }
     }
   };
 
   // Save all ready rows
-  const handleSaveAllReady = async () => {
+  const handleSaveAllReady = async (overrideItemId = null) => {
     const readyItems = batchItems.filter(
-      (it) =>
-        !it.saved &&
-        (it.status === 'ready' || it.is_ready) &&
-        parseFloat(it.amount) > 0 &&
-        it.merchant?.trim() &&
-        it.expense_date &&
-        /^\d{4}-\d{2}-\d{2}$/.test(it.expense_date)
+      (it) => !it.saved && validateScannerRow(it).isReady
     );
 
     if (readyItems.length === 0) {
@@ -479,44 +774,125 @@ export const AddExpensePage = () => {
       return;
     }
 
-    // Check for potential duplicates among ready items
-    const duplicates = readyItems.filter((it) =>
-      Boolean(checkTransactionDuplicate(it, batchItems, existingExpenses))
-    );
-    if (duplicates.length > 0) {
-      const proceed = window.confirm(
-        `Notice: ${duplicates.length} of the ${readyItems.length} transaction(s) ready to save are flagged as potential duplicates. Do you want to proceed and save them?`
-      );
-      if (!proceed) return;
+    setIsBatchSaving(true);
+    if (duplicateModalState.isOpen) {
+      setDuplicateModalState((prev) => ({ ...prev, isRetrying: true }));
     }
 
-    setIsBatchSaving(true);
     try {
-      const payload = readyItems.map((it) => ({
-        amount: parseFloat(it.amount),
-        merchant: it.merchant.trim(),
-        category: it.category || 'Food & Dining',
-        expense_date: it.expense_date,
-        notes: it.notes?.trim() || undefined,
-      }));
+      const payload = buildBatchPayload(readyItems, overrideItemId);
 
       await expenseService.createBatchExpenses(payload);
 
       setBatchItems((prev) =>
+        prev.map((it) => {
+          if (readyItems.some((r) => r.id === it.id)) {
+            const wasOverridden = it.id === overrideItemId || Boolean(it.allow_duplicate);
+            return {
+              ...it,
+              saved: true,
+              status: 'saved',
+              saving: false,
+              error: '',
+              duplicateError: null,
+              allow_duplicate: wasOverridden,
+            };
+          }
+          return it;
+        })
+      );
+
+      setDuplicateModalState((prev) => ({ ...prev, isOpen: false, isRetrying: false }));
+      success(`Successfully saved all ${readyItems.length} expenses to your dashboard!`);
+    } catch (err) {
+      if (isDuplicateConflictError(err)) {
+        const dupDetails = extractDuplicateDetails(err);
+        const reason = dupDetails?.reason || 'similar_transaction';
+        const message = dupDetails?.message || 'Possible duplicate expense detected in batch.';
+        const existingExpense = dupDetails?.existing_expense || null;
+
+        // Safely map duplicate_index to the exact offending item
+        const offendingItem = mapBatchDuplicateItem(dupDetails, readyItems);
+
+        if (offendingItem) {
+          setBatchItems((prev) =>
+            prev.map((it) =>
+              it.id === offendingItem.id
+                ? {
+                    ...it,
+                    duplicateError: { reason, message, existing_expense: existingExpense },
+                  }
+                : it
+            )
+          );
+
+          setDuplicateModalState({
+            isOpen: true,
+            itemId: offendingItem.id,
+            candidate: offendingItem,
+            reason,
+            message,
+            existingExpense,
+            isBatch: true,
+            batchCount: readyItems.length,
+            isRetrying: false,
+          });
+        }
+
+        toastError(
+          `Batch save paused: 1 item matched an existing transaction (${existingExpense?.merchant || 'duplicate'}). No expenses were saved.`
+        );
+      } else {
+        const msg =
+          err.response?.data?.error ||
+          err.response?.data?.details?.[0]?.message ||
+          'Failed to save batch expenses. Please check your connection and try again.';
+        toastError(msg);
+      }
+    } finally {
+      setIsBatchSaving(false);
+      setDuplicateModalState((prev) => ({ ...prev, isRetrying: false }));
+    }
+  };
+
+  // Duplicate Modal callbacks
+  const handleConfirmDuplicateOverride = (candidateItem) => {
+    if (!candidateItem) return;
+
+    if (duplicateModalState.isBatch) {
+      // Mark allow_duplicate strictly on THIS item
+      setBatchItems((prev) =>
         prev.map((it) =>
-          readyItems.some((r) => r.id === it.id)
-            ? { ...it, saved: true, status: 'saved', saving: false, error: '' }
+          it.id === candidateItem.id
+            ? { ...it, allow_duplicate: true, duplicateError: null }
             : it
         )
       );
-
-      success(`Successfully saved all ${readyItems.length} expenses to your dashboard!`);
-    } catch (err) {
-      const msg = err.response?.data?.error || 'Failed to save batch expenses.';
-      toastError(msg);
-    } finally {
-      setIsBatchSaving(false);
+      // Retry batch save with this item explicitly overridden
+      handleSaveAllReady(candidateItem.id);
+    } else {
+      // Single save retry
+      handleSaveSingleItem(candidateItem.id, { allow_duplicate: true });
     }
+  };
+
+  const handleOpenDuplicateModal = (item) => {
+    if (!item || !item.duplicateError) return;
+    setDuplicateModalState({
+      isOpen: true,
+      itemId: item.id,
+      candidate: item,
+      reason: item.duplicateError.reason || 'similar_transaction',
+      message: item.duplicateError.message || 'Possible duplicate expense detected.',
+      existingExpense: item.duplicateError.existing_expense || null,
+      isBatch: false,
+      batchCount: 1,
+      isRetrying: false,
+    });
+  };
+
+  const handleCloseDuplicateModal = () => {
+    setDuplicateModalState((prev) => ({ ...prev, isOpen: false, isRetrying: false }));
   };
 
   // Clear all items
@@ -543,12 +919,14 @@ export const AddExpensePage = () => {
 
     batchItems.forEach((it) => {
       const amt = parseFloat(it.amount);
-      if (!isNaN(amt) && amt > 0) detectedTotal += amt;
+      if (!isNaN(amt) && amt > 0 && (!it.currency || it.currency === 'INR')) {
+        detectedTotal += amt;
+      }
 
-      const hasValidDate = Boolean(it.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(it.expense_date));
+      const isItemReady = validateScannerRow(it).isReady;
       if (it.saved) {
         savedCount++;
-      } else if ((it.status === 'ready' || it.is_ready) && amt > 0 && it.merchant?.trim() && hasValidDate) {
+      } else if (isItemReady) {
         readyCount++;
       } else if (it.status === 'scanning') {
         scanningCount++;
@@ -799,9 +1177,19 @@ export const AddExpensePage = () => {
           onSaveItem={handleSaveSingleItem}
           onSaveAll={handleSaveAllReady}
           onClearAll={handleClearBatch}
+          onReviewDuplicate={handleOpenDuplicateModal}
           isBatchSaving={isBatchSaving}
         />
       </div>
+
+      {/* E. Duplicate Warning Modal */}
+      <DuplicateWarningModal
+        isOpen={duplicateModalState.isOpen}
+        onClose={handleCloseDuplicateModal}
+        duplicateData={duplicateModalState}
+        onConfirmOverride={handleConfirmDuplicateOverride}
+        isRetrying={duplicateModalState.isRetrying}
+      />
     </div>
   );
 };

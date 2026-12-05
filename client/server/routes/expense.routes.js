@@ -8,6 +8,8 @@ import {
   deleteExpense,
   getSummary,
   scanReceipt,
+  splitExpense,
+  revertExpenseSplit,
 } from '../controllers/expense.controller.js';
 import { authenticateToken } from '../middleware/auth.middleware.js';
 
@@ -21,6 +23,8 @@ router.get('/summary', getSummary);
 router.post('/scan-receipt', scanReceipt);
 router.post('/batch', createBatchExpenses);
 router.get('/:id', getExpenseById);
+router.post('/:id/splits', splitExpense);
+router.delete('/:id/splits', revertExpenseSplit);
 router.post('/', createExpense);
 router.put('/:id', updateExpense);
 router.delete('/:id', deleteExpense);

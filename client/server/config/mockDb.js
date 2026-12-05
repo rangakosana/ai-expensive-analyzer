@@ -16,6 +16,7 @@ export class MockDatabase {
   reset() {
     this.users = [];
     this.expenses = [];
+    this.expense_splits = [];
     this.ai_insights = [];
     this.budgets = [];
     this.refresh_tokens = [];
@@ -33,6 +34,7 @@ export class MockDatabase {
         const data = JSON.parse(raw);
         this.users = Array.isArray(data.users) ? data.users : [];
         this.expenses = Array.isArray(data.expenses) ? data.expenses : [];
+        this.expense_splits = Array.isArray(data.expense_splits) ? data.expense_splits : [];
         this.ai_insights = Array.isArray(data.ai_insights) ? data.ai_insights : [];
         this.budgets = Array.isArray(data.budgets) ? data.budgets : [];
 
@@ -60,6 +62,7 @@ export class MockDatabase {
       const data = {
         users: this.users,
         expenses: this.expenses,
+        expense_splits: this.expense_splits,
         ai_insights: this.ai_insights,
         budgets: this.budgets,
       };
@@ -83,6 +86,7 @@ export class MockDatabase {
     });
     // Fresh zero-state: no fake expenses or pre-seeded budgets
     this.expenses = [];
+    this.expense_splits = [];
     this.budgets = [];
     this.ai_insights = [];
   }
@@ -202,7 +206,7 @@ export class MockDatabase {
     // 5. Insert expense
     if (sql.startsWith('INSERT INTO expenses')) {
       const id = crypto.randomUUID();
-      const [user_id, amount, merchant, category, expense_date, notes] = params;
+      const [user_id, amount, merchant, category, expense_date, notes, receipt_image, receipt_data] = params;
       const expense = {
         id,
         user_id,
@@ -211,6 +215,9 @@ export class MockDatabase {
         category,
         expense_date,
         notes: notes || null,
+        is_split: false,
+        receipt_image: receipt_image || null,
+        receipt_data: receipt_data ? (typeof receipt_data === 'string' ? JSON.parse(receipt_data) : receipt_data) : null,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
       };
@@ -224,11 +231,67 @@ export class MockDatabase {
       const [id, user_id] = params;
       const initialLength = this.expenses.length;
       this.expenses = this.expenses.filter((e) => !(e.id === id && e.user_id === user_id));
+      this.expense_splits = this.expense_splits.filter((s) => s.expense_id !== id);
       const deletedCount = initialLength - this.expenses.length;
       if (deletedCount > 0) {
         this.saveToDisk();
       }
       return { rows: [], rowCount: deletedCount };
+    }
+
+    // --- EXPENSE SPLITS QUERIES ---
+    if (sql.startsWith('DELETE FROM expense_splits WHERE expense_id = $1')) {
+      const expenseId = params[0];
+      const userId = params[1];
+      const initialCount = this.expense_splits.length;
+      this.expense_splits = this.expense_splits.filter((s) => {
+        if (s.expense_id !== expenseId) return true;
+        if (userId && s.user_id && s.user_id !== userId) return true;
+        return false;
+      });
+      this.saveToDisk();
+      return { rows: [], rowCount: initialCount - this.expense_splits.length };
+    }
+
+    if (sql.startsWith('INSERT INTO expense_splits')) {
+      const id = crypto.randomUUID();
+      const [expense_id, user_id, category, amount, description] = params;
+      const split = {
+        id,
+        expense_id,
+        user_id,
+        category,
+        amount: Number(amount),
+        description: description || null,
+        created_at: new Date().toISOString(),
+      };
+      this.expense_splits.push(split);
+      this.saveToDisk();
+      return { rows: [split], rowCount: 1 };
+    }
+
+    if (sql.startsWith('SELECT') && sql.includes('FROM expense_splits WHERE expense_id = $1')) {
+      const expenseId = params[0];
+      const splits = this.expense_splits.filter((s) => s.expense_id === expenseId);
+      return { rows: splits.map((s) => ({ ...s })), rowCount: splits.length };
+    }
+
+    if (sql.startsWith('SELECT') && sql.includes('FROM expense_splits WHERE expense_id = ANY')) {
+      const expenseIds = Array.isArray(params[0]) ? params[0] : [];
+      const splits = this.expense_splits.filter((s) => expenseIds.includes(s.expense_id));
+      return { rows: splits.map((s) => ({ ...s })), rowCount: splits.length };
+    }
+
+    if (sql.startsWith('UPDATE expenses') && sql.includes('SET is_split =')) {
+      const expenseId = params[0];
+      const expense = this.expenses.find((e) => e.id === expenseId);
+      if (expense) {
+        expense.is_split = sql.includes('SET is_split = true');
+        expense.updated_at = new Date().toISOString();
+        this.saveToDisk();
+        return { rows: [expense], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
     }
 
     // 7. Select single expense by id and user_id
@@ -247,17 +310,33 @@ export class MockDatabase {
       return { rows: [{ total_spent: total, transaction_count: filtered.length }], rowCount: 1 };
     }
 
-    // 9. Summary query - Category breakdown
-    if (sql.includes('GROUP BY category')) {
+    // 9. Summary query - Category breakdown (combines unsplit expenses and split allocations)
+    if (sql.includes('GROUP BY category') || sql.includes('combined_categories')) {
       const [userId, month] = params;
       const excludeHousing = sql.includes("category != 'Housing'");
-      const filtered = this.expenses.filter((e) => e.user_id === userId && e.expense_date.startsWith(month) && (!excludeHousing || e.category !== 'Housing'));
       const map = {};
-      filtered.forEach((e) => {
-        if (!map[e.category]) map[e.category] = { total_spent: 0, count: 0 };
-        map[e.category].total_spent += e.amount;
-        map[e.category].count += 1;
-      });
+
+      // 1. Unsplit expenses
+      this.expenses
+        .filter((e) => e.user_id === userId && e.expense_date.startsWith(month) && (!e.is_split) && (!excludeHousing || e.category !== 'Housing'))
+        .forEach((e) => {
+          if (!map[e.category]) map[e.category] = { total_spent: 0, count: 0 };
+          map[e.category].total_spent += e.amount;
+          map[e.category].count += 1;
+        });
+
+      // 2. Split expense allocations
+      this.expense_splits
+        .filter((s) => {
+          const parent = this.expenses.find((e) => e.id === s.expense_id);
+          return parent && parent.user_id === userId && parent.expense_date.startsWith(month) && parent.is_split && (!excludeHousing || s.category !== 'Housing');
+        })
+        .forEach((s) => {
+          if (!map[s.category]) map[s.category] = { total_spent: 0, count: 0 };
+          map[s.category].total_spent += s.amount;
+          map[s.category].count += 1;
+        });
+
       const rows = Object.entries(map).map(([category, val]) => ({
         category,
         total_spent: val.total_spent,
@@ -279,6 +358,11 @@ export class MockDatabase {
     if (sql.startsWith('SELECT') && sql.includes('FROM expenses WHERE user_id = $1')) {
       const userId = params[0];
       let results = this.expenses.filter((e) => e.user_id === userId);
+
+      if (sql.includes('AND id != $2') || sql.includes('id != $2')) {
+        const excludeId = params[1];
+        results = results.filter((e) => e.id !== excludeId);
+      }
 
       if (sql.includes("AND TO_CHAR(expense_date, 'YYYY-MM-DD') =")) {
         const dateParam = params.find((p, idx) => idx > 0 && typeof p === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p));
@@ -303,10 +387,14 @@ export class MockDatabase {
         }
       }
 
-      if (sql.includes('AND category =')) {
-        const catIndex = params.findIndex((p, idx) => idx > 0 && ['Housing', 'Food & Dining', 'Transportation', 'Utilities', 'Entertainment', 'Healthcare', 'Shopping', 'Personal Care', 'Miscellaneous'].includes(p));
-        if (catIndex > -1) {
-          results = results.filter((e) => e.category === params[catIndex]);
+      if (sql.includes('AND category =') || sql.includes('expense_splits WHERE category =')) {
+        const catParam = params.find((p, idx) => idx > 0 && ['Housing', 'Food & Dining', 'Transportation', 'Utilities', 'Entertainment', 'Healthcare', 'Shopping', 'Personal Care', 'Miscellaneous'].includes(p));
+        if (catParam) {
+          results = results.filter((e) => {
+            if (!e.is_split && e.category === catParam) return true;
+            if (e.is_split && this.expense_splits.some((s) => s.expense_id === e.id && s.category === catParam)) return true;
+            return false;
+          });
         }
       }
 
@@ -331,13 +419,35 @@ export class MockDatabase {
         return { rows: [], rowCount: 0 };
       }
 
-      for (let i = 2; i < params.length; i++) {
-        const val = params[i];
-        if (typeof val === 'number') expense.amount = val;
-        else if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)) expense.expense_date = val;
-        else if (typeof val === 'string' && ['Housing', 'Food & Dining', 'Transportation', 'Utilities', 'Entertainment', 'Healthcare', 'Shopping', 'Personal Care', 'Miscellaneous'].includes(val)) expense.category = val;
-        else if (typeof val === 'string' && val.length > 0) expense.merchant = val;
+      // Parse SQL SET clauses (e.g. amount = $3, merchant = $4)
+      const setMatch = sql.match(/SET\s+([\s\S]+?)\s+WHERE/i);
+      if (setMatch) {
+        const assignments = setMatch[1].split(',').map((s) => s.trim());
+        for (const assignment of assignments) {
+          const match = assignment.match(/^([a-z_]+)\s*=\s*\$(\d+)$/i);
+          if (match) {
+            const col = match[1];
+            const pIdx = parseInt(match[2], 10) - 1;
+            const val = params[pIdx];
+            if (col === 'amount') expense.amount = Number(val);
+            else if (col === 'merchant') expense.merchant = val;
+            else if (col === 'category') expense.category = val;
+            else if (col === 'expense_date') expense.expense_date = val;
+            else if (col === 'notes') expense.notes = val || null;
+            else if (col === 'receipt_image') expense.receipt_image = val || null;
+            else if (col === 'receipt_data') expense.receipt_data = val ? (typeof val === 'string' ? JSON.parse(val) : val) : null;
+          }
+        }
+      } else {
+        for (let i = 2; i < params.length; i++) {
+          const val = params[i];
+          if (typeof val === 'number') expense.amount = val;
+          else if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val)) expense.expense_date = val;
+          else if (typeof val === 'string' && ['Housing', 'Food & Dining', 'Transportation', 'Utilities', 'Entertainment', 'Healthcare', 'Shopping', 'Personal Care', 'Miscellaneous'].includes(val)) expense.category = val;
+          else if (typeof val === 'string' && val.length > 0) expense.merchant = val;
+        }
       }
+
       expense.updated_at = new Date().toISOString();
       this.saveToDisk();
       return { rows: [{ ...expense }], rowCount: 1 };

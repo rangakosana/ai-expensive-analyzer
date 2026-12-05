@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Edit2, Trash2, Calendar, FileText, AlertTriangle, Inbox } from 'lucide-react';
+import { Edit2, Trash2, Calendar, FileText, AlertTriangle, Inbox, Receipt, Split } from 'lucide-react';
 import { TableSkeleton } from './LoadingSpinner.jsx';
+import { DigitalReceiptModal } from './DigitalReceiptModal.jsx';
 
 const CATEGORY_BADGE_CLASSES = {
   'Housing': 'bg-indigo-50 text-indigo-700 border-indigo-200',
@@ -19,11 +20,13 @@ export const ExpenseTable = ({
   expenses = [],
   loading = false,
   onDelete,
+  onExpenseUpdated,
   showActions = true,
   limit,
 }) => {
   const [expenseToDelete, setExpenseToDelete] = useState(null);
   const [deleting, setDeleting] = useState(false);
+  const [selectedExpenseForReceipt, setSelectedExpenseForReceipt] = useState(null);
 
   if (loading) {
     return <TableSkeleton rows={limit || 5} />;
@@ -78,15 +81,33 @@ export const ExpenseTable = ({
               {/* Header: Merchant & Amount */}
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0 flex-1">
-                  <h4 className="text-sm font-bold text-slate-900 truncate">
-                    {expense.merchant}
-                  </h4>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedExpenseForReceipt(expense)}
+                    className="text-sm font-bold text-slate-900 truncate hover:text-indigo-600 transition-colors text-left flex items-center gap-1.5"
+                  >
+                    <span>{expense.merchant}</span>
+                    {expense.receipt_image && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" title="Receipt attached" />
+                    )}
+                  </button>
                   <div className="flex items-center space-x-2 mt-1 flex-wrap gap-y-1">
-                    <span
-                      className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${badgeClass}`}
-                    >
-                      {expense.category}
-                    </span>
+                    {expense.is_split ? (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedExpenseForReceipt(expense)}
+                        className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-bold border bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 transition-colors"
+                      >
+                        <Split className="w-2.5 h-2.5 mr-1 text-purple-600" />
+                        Split ({expense.splits?.length || 'Multi'})
+                      </button>
+                    ) : (
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold border ${badgeClass}`}
+                      >
+                        {expense.category}
+                      </span>
+                    )}
                     <span className="flex items-center text-xs text-slate-500">
                       <Calendar className="w-3 h-3 mr-1 text-slate-400" />
                       {expense.expense_date}
@@ -112,6 +133,14 @@ export const ExpenseTable = ({
               {/* Action Buttons */}
               {showActions && (
                 <div className="flex items-center justify-end space-x-2 pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedExpenseForReceipt(expense)}
+                    className="inline-flex items-center px-2.5 py-1 text-xs font-semibold text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors border border-indigo-200"
+                  >
+                    <Receipt className="w-3.5 h-3.5 mr-1" />
+                    Receipt
+                  </button>
                   <Link
                     to={`/expenses/${expense.id}/edit`}
                     className="inline-flex items-center px-2.5 py-1 text-xs font-semibold text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors border border-slate-200"
@@ -179,16 +208,37 @@ export const ExpenseTable = ({
 
                     {/* Merchant */}
                     <td className="px-6 py-4 whitespace-nowrap">
-                      <div className="text-sm font-semibold text-slate-900">{expense.merchant}</div>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedExpenseForReceipt(expense)}
+                        className="text-sm font-semibold text-slate-900 hover:text-indigo-600 transition-colors text-left flex items-center gap-1.5"
+                      >
+                        <span>{expense.merchant}</span>
+                        {expense.receipt_image && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" title="Receipt image attached" />
+                        )}
+                      </button>
                     </td>
 
                     {/* Category */}
                     <td className="px-6 py-4 whitespace-nowrap">
-                      <span
-                        className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium border ${badgeClass}`}
-                      >
-                        {expense.category}
-                      </span>
+                      {expense.is_split ? (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedExpenseForReceipt(expense)}
+                          className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-bold border bg-purple-50 text-purple-700 border-purple-200 hover:bg-purple-100 transition-colors shadow-2xs"
+                          title="View split category breakdown"
+                        >
+                          <Split className="w-3 h-3 mr-1 text-purple-600" />
+                          Split ({expense.splits?.length || 'Multi'})
+                        </button>
+                      ) : (
+                        <span
+                          className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-medium border ${badgeClass}`}
+                        >
+                          {expense.category}
+                        </span>
+                      )}
                     </td>
 
                     {/* Notes */}
@@ -211,7 +261,15 @@ export const ExpenseTable = ({
                     {/* Actions */}
                     {showActions && (
                       <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
-                        <div className="flex items-center justify-end space-x-2">
+                        <div className="flex items-center justify-end space-x-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setSelectedExpenseForReceipt(expense)}
+                            className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                            title="View Digital Receipt"
+                          >
+                            <Receipt className="w-4 h-4" />
+                          </button>
                           <Link
                             to={`/expenses/${expense.id}/edit`}
                             className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
@@ -236,6 +294,19 @@ export const ExpenseTable = ({
           </table>
         </div>
       </div>
+
+      {/* Digital Receipt & Category Splitter Modal */}
+      {selectedExpenseForReceipt && (
+        <DigitalReceiptModal
+          expense={selectedExpenseForReceipt}
+          isOpen={Boolean(selectedExpenseForReceipt)}
+          onClose={() => setSelectedExpenseForReceipt(null)}
+          onExpenseUpdated={(updated) => {
+            if (onExpenseUpdated) onExpenseUpdated(updated);
+            setSelectedExpenseForReceipt(updated);
+          }}
+        />
+      )}
 
       {/* Delete Confirmation Modal */}
       {expenseToDelete && (

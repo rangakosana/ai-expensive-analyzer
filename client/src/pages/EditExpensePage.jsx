@@ -12,10 +12,15 @@ import {
   Loader2,
   AlertCircle,
   AlertTriangle,
+  Receipt,
+  Split,
 } from 'lucide-react';
 import { expenseService } from '../services/api.js';
 import { LoadingSpinner } from '../components/LoadingSpinner.jsx';
 import { useToast } from '../components/Toast.jsx';
+import { DigitalReceiptModal } from '../components/DigitalReceiptModal.jsx';
+import { DuplicateWarningModal } from '../components/DuplicateWarningModal.jsx';
+import { isDuplicateConflictError, extractDuplicateDetails } from '../utils/scannerUtils.js';
 
 const CATEGORIES = [
   'Food & Dining',
@@ -44,6 +49,21 @@ export const EditExpensePage = () => {
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [expenseRecord, setExpenseRecord] = useState(null);
+  const [isReceiptOpen, setIsReceiptOpen] = useState(false);
+
+  // Duplicate Warning Modal State
+  const [duplicateModalState, setDuplicateModalState] = useState({
+    isOpen: false,
+    candidate: null,
+    reason: 'similar_transaction',
+    message: '',
+    existing_expense: null,
+    isBatch: false,
+    isEdit: true,
+    batchCount: 1,
+    isRetrying: false,
+  });
 
   useEffect(() => {
     const fetchExpense = async () => {
@@ -51,6 +71,7 @@ export const EditExpensePage = () => {
       try {
         const response = await expenseService.getExpenseById(id);
         const exp = response.data;
+        setExpenseRecord(exp);
         setAmount(String(exp.amount));
         setMerchant(exp.merchant);
         setCategory(exp.category);
@@ -67,8 +88,7 @@ export const EditExpensePage = () => {
     fetchExpense();
   }, [id, toastError]);
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const executeUpdate = async (options = {}) => {
     setErrorMsg('');
 
     const numericAmount = parseFloat(amount);
@@ -82,7 +102,13 @@ export const EditExpensePage = () => {
       return;
     }
 
+    const allowDuplicate = options.allow_duplicate === true;
+
     setSaving(true);
+    if (duplicateModalState.isOpen) {
+      setDuplicateModalState((prev) => ({ ...prev, isRetrying: true }));
+    }
+
     try {
       await expenseService.updateExpense(id, {
         amount: numericAmount,
@@ -90,20 +116,64 @@ export const EditExpensePage = () => {
         category,
         expense_date: expenseDate,
         notes: notes.trim() || null,
+        allow_duplicate: allowDuplicate,
       });
 
+      setDuplicateModalState((prev) => ({ ...prev, isOpen: false, isRetrying: false }));
       success('Expense updated successfully!');
       navigate('/expenses');
     } catch (err) {
-      const msg =
-        err.response?.data?.error ||
-        err.response?.data?.details?.[0]?.message ||
-        'Failed to update expense.';
-      setErrorMsg(msg);
-      toastError(msg);
+      if (isDuplicateConflictError(err)) {
+        const dupDetails = extractDuplicateDetails(err);
+        const refId =
+          expenseRecord?.receipt_data?.reference_id ||
+          expenseRecord?.receipt_data?.referenceId ||
+          '';
+
+        setDuplicateModalState({
+          isOpen: true,
+          candidate: {
+            id,
+            merchant: merchant.trim(),
+            amount: numericAmount,
+            category,
+            expense_date: expenseDate,
+            notes: notes.trim() || null,
+            reference_id: refId,
+          },
+          reason: dupDetails?.reason || 'similar_transaction',
+          message: dupDetails?.message || 'Possible duplicate expense detected.',
+          existing_expense: dupDetails?.existing_expense || null,
+          isBatch: false,
+          isEdit: true,
+          batchCount: 1,
+          isRetrying: false,
+        });
+      } else {
+        const msg =
+          err.response?.data?.error ||
+          err.response?.data?.details?.[0]?.message ||
+          'Failed to update expense.';
+        setErrorMsg(msg);
+        toastError(msg);
+        setDuplicateModalState((prev) => ({ ...prev, isRetrying: false }));
+      }
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    executeUpdate({ allow_duplicate: false });
+  };
+
+  const handleConfirmDuplicateOverride = () => {
+    executeUpdate({ allow_duplicate: true });
+  };
+
+  const handleCloseDuplicateModal = () => {
+    setDuplicateModalState((prev) => ({ ...prev, isOpen: false, isRetrying: false }));
   };
 
   const handleDelete = async () => {
@@ -170,20 +240,62 @@ export const EditExpensePage = () => {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowDeleteModal(true)}
-            className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors"
-          >
-            <Trash2 className="w-4 h-4 mr-1.5" />
-            Delete
-          </button>
+          <div className="flex items-center space-x-2">
+            <button
+              type="button"
+              onClick={() => setIsReceiptOpen(true)}
+              className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-colors shadow-2xs"
+            >
+              <Receipt className="w-4 h-4 mr-1.5" />
+              Digital Receipt
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowDeleteModal(true)}
+              className="inline-flex items-center px-3 py-1.5 text-xs font-semibold rounded-lg text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-colors"
+            >
+              <Trash2 className="w-4 h-4 mr-1.5" />
+              Delete
+            </button>
+          </div>
         </div>
+
+        {expenseRecord?.is_split && (
+          <div className="mb-6 p-4 rounded-xl bg-purple-50 border border-purple-200 flex items-start space-x-3 text-purple-900 text-xs sm:text-sm">
+            <Split className="w-5 h-5 text-purple-600 flex-shrink-0 mt-0.5" />
+            <div className="flex-1">
+              <span className="font-bold">Split Expense Protected: </span>
+              This expense is split across multiple categories. Its total amount and categories are locked to maintain accounting consistency. To change the total or modify allocations, open{' '}
+              <button
+                type="button"
+                onClick={() => setIsReceiptOpen(true)}
+                className="font-bold underline text-purple-700 hover:text-purple-900 cursor-pointer"
+              >
+                Digital Receipt
+              </button>
+              . You may still safely edit Merchant, Date, and Notes below.
+            </div>
+          </div>
+        )}
 
         {errorMsg && (
           <div className="mb-6 p-4 rounded-xl bg-rose-50 border border-rose-200 flex items-start space-x-3 text-rose-800 text-sm">
             <AlertCircle className="w-5 h-5 text-rose-600 flex-shrink-0 mt-0.5" />
-            <span>{errorMsg}</span>
+            <div className="flex-1">
+              <span className="font-semibold">{errorMsg}</span>
+              {expenseRecord?.is_split && (
+                <div className="mt-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsReceiptOpen(true)}
+                    className="inline-flex items-center text-xs font-bold text-indigo-700 hover:text-indigo-900 underline cursor-pointer"
+                  >
+                    <Receipt className="w-3.5 h-3.5 mr-1" />
+                    Open Digital Receipt & Split Allocations
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -208,6 +320,12 @@ export const EditExpensePage = () => {
                 className="w-full pl-10 pr-4 py-2.5 text-base font-semibold bg-slate-50 border border-slate-300 rounded-xl focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-600 focus:border-transparent transition-all"
               />
             </div>
+            {expenseRecord?.is_split && (
+              <p className="text-[11px] text-purple-700 mt-1.5 flex items-center">
+                <Split className="w-3 h-3 mr-1 inline" />
+                Total amount is locked to category allocations (₹{Number(expenseRecord.amount).toFixed(2)}).
+              </p>
+            )}
           </div>
 
           {/* Merchant */}
@@ -254,6 +372,12 @@ export const EditExpensePage = () => {
                   ))}
                 </select>
               </div>
+              {expenseRecord?.is_split && (
+                <p className="text-[11px] text-purple-700 mt-1.5 flex items-center">
+                  <Split className="w-3 h-3 mr-1 inline" />
+                  Allocated across categories. Manage in Digital Receipt.
+                </p>
+              )}
             </div>
 
             {/* Date */}
@@ -363,6 +487,32 @@ export const EditExpensePage = () => {
           </div>
         </div>
       )}
+
+      {/* Digital Receipt & Category Split Modal */}
+      {expenseRecord && (
+        <DigitalReceiptModal
+          expense={expenseRecord}
+          isOpen={isReceiptOpen}
+          onClose={() => setIsReceiptOpen(false)}
+          onExpenseUpdated={(updated) => {
+            setExpenseRecord(updated);
+            setAmount(String(updated.amount));
+            setMerchant(updated.merchant);
+            setCategory(updated.category);
+            setExpenseDate(updated.expense_date);
+            setNotes(updated.notes || '');
+          }}
+        />
+      )}
+
+      {/* Duplicate Confirmation & Warning Modal */}
+      <DuplicateWarningModal
+        isOpen={duplicateModalState.isOpen}
+        onClose={handleCloseDuplicateModal}
+        duplicateData={duplicateModalState}
+        onConfirmOverride={handleConfirmDuplicateOverride}
+        isRetrying={duplicateModalState.isRetrying}
+      />
     </div>
   );
 };

@@ -21,11 +21,26 @@ CREATE TABLE IF NOT EXISTS expenses (
     category VARCHAR(50) NOT NULL,
     expense_date DATE NOT NULL,
     notes TEXT,
+    is_split BOOLEAN NOT NULL DEFAULT false,
+    receipt_image TEXT,
+    receipt_data JSONB,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
--- 3. AI Insights Table
+-- 3. Expense Splits Table (Optional Category Allocation)
+CREATE TABLE IF NOT EXISTS expense_splits (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    expense_id UUID NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    category VARCHAR(50) NOT NULL,
+    amount DECIMAL(12, 2) NOT NULL CHECK (amount > 0),
+    description VARCHAR(255),
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+);
+
+-- 4. AI Insights Table
 CREATE TABLE IF NOT EXISTS ai_insights (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -35,7 +50,7 @@ CREATE TABLE IF NOT EXISTS ai_insights (
     UNIQUE (user_id, report_month)
 );
 
--- 4. Budgets & Fixed Obligations Table
+-- 5. Budgets & Fixed Obligations Table
 CREATE TABLE IF NOT EXISTS budgets (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -47,7 +62,7 @@ CREATE TABLE IF NOT EXISTS budgets (
     UNIQUE (user_id)
 );
 
--- 5. Refresh Tokens Table (Revocable Session Store)
+-- 6. Refresh Tokens Table (Revocable Session Store)
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -58,11 +73,16 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     replaced_by_token_hash VARCHAR(255)
 );
 
--- 6. Indexes for query optimization & user data isolation
+-- 7. Indexes for query optimization & user data isolation
 CREATE INDEX IF NOT EXISTS idx_expenses_user_date ON expenses(user_id, expense_date);
 CREATE INDEX IF NOT EXISTS idx_expenses_user_category ON expenses(user_id, category);
+CREATE INDEX IF NOT EXISTS idx_expenses_is_split ON expenses(is_split);
+CREATE INDEX IF NOT EXISTS idx_expense_splits_expense ON expense_splits(expense_id);
+CREATE INDEX IF NOT EXISTS idx_expense_splits_user ON expense_splits(user_id);
+CREATE INDEX IF NOT EXISTS idx_expense_splits_category ON expense_splits(category);
 CREATE INDEX IF NOT EXISTS idx_ai_insights_user_month ON ai_insights(user_id, report_month);
 CREATE INDEX IF NOT EXISTS idx_budgets_user ON budgets(user_id);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_hash ON refresh_tokens(token_hash);
 CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user ON refresh_tokens(user_id);
+
 

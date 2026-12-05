@@ -15,20 +15,16 @@ import {
   CheckCircle2,
   UploadCloud,
   ShieldAlert,
+  AlertTriangle,
+  Info,
 } from 'lucide-react';
-import { checkTransactionDuplicate } from '../utils/scannerUtils.js';
+import {
+  checkTransactionDuplicate,
+  validateScannerRow,
+  VALID_SCANNER_CATEGORIES,
+} from '../utils/scannerUtils.js';
 
-const CATEGORIES = [
-  'Food & Dining',
-  'Transportation',
-  'Shopping',
-  'Entertainment',
-  'Healthcare',
-  'Personal Care',
-  'Utilities',
-  'Housing',
-  'Miscellaneous',
-];
+const CATEGORIES = VALID_SCANNER_CATEGORIES;
 
 const CATEGORY_COLORS = {
   'Food & Dining': 'bg-emerald-50 text-emerald-700 border-emerald-200',
@@ -50,12 +46,13 @@ export const BatchReceiptScannerTable = ({
   onSaveItem,
   onSaveAll,
   onClearAll,
+  onReviewDuplicate,
   isBatchSaving = false,
 }) => {
   const [lightboxItem, setLightboxItem] = useState(null);
   const [activeFilter, setActiveFilter] = useState('all'); // 'all' | 'ready' | 'needs_review' | 'saved'
 
-  // Summary counts
+  // Summary counts using holistic validation
   const { readyCount, needsReviewCount, savedCount, totalDetectedAmount } = useMemo(() => {
     let ready = 0;
     let needsReview = 0;
@@ -64,15 +61,14 @@ export const BatchReceiptScannerTable = ({
 
     items.forEach((it) => {
       const amt = parseFloat(it.amount);
-      if (!isNaN(amt) && amt > 0) totalAmt += amt;
+      if (!isNaN(amt) && amt > 0 && (!it.currency || it.currency === 'INR')) {
+        totalAmt += amt;
+      }
 
-      const hasMerchant = Boolean(it.merchant?.trim());
-      const hasValidDate = Boolean(it.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(it.expense_date));
-      const isItemReady = (it.is_ready || it.status === 'ready') && amt > 0 && hasMerchant && hasValidDate;
-
+      const rowValidation = validateScannerRow(it);
       if (it.saved) {
         saved++;
-      } else if (isItemReady) {
+      } else if (rowValidation.isReady) {
         ready++;
       } else if (it.status !== 'queued' && it.status !== 'scanning') {
         needsReview++;
@@ -90,15 +86,7 @@ export const BatchReceiptScannerTable = ({
   // Filtered items
   const filteredItems = useMemo(() => {
     if (activeFilter === 'ready') {
-      return items.filter(
-        (it) =>
-          !it.saved &&
-          (it.is_ready || it.status === 'ready') &&
-          parseFloat(it.amount) > 0 &&
-          it.merchant?.trim() &&
-          it.expense_date &&
-          /^\d{4}-\d{2}-\d{2}$/.test(it.expense_date)
-      );
+      return items.filter((it) => !it.saved && validateScannerRow(it).isReady);
     }
     if (activeFilter === 'needs_review') {
       return items.filter(
@@ -106,11 +94,7 @@ export const BatchReceiptScannerTable = ({
           !it.saved &&
           it.status !== 'queued' &&
           it.status !== 'scanning' &&
-          (!it.is_ready ||
-            !it.merchant?.trim() ||
-            !parseFloat(it.amount) ||
-            !it.expense_date ||
-            !/^\d{4}-\d{2}-\d{2}$/.test(it.expense_date))
+          !validateScannerRow(it).isReady
       );
     }
     if (activeFilter === 'saved') {
@@ -261,11 +245,9 @@ export const BatchReceiptScannerTable = ({
                   const isQueued = item.status === 'queued';
                   const isSaved = item.saved;
                   const isSaving = item.saving;
-                  const amt = parseFloat(item.amount);
-                  const hasMerchant = Boolean(item.merchant?.trim());
-                  const hasValidAmount = !isNaN(amt) && amt > 0;
-                  const hasValidDate = Boolean(item.expense_date && /^\d{4}-\d{2}-\d{2}$/.test(item.expense_date));
-                  const isReady = (item.is_ready || item.status === 'ready') && hasMerchant && hasValidAmount && hasValidDate;
+
+                  const validation = validateScannerRow(item);
+                  const isReady = validation.isReady;
                   const isNeedsReview = !isSaved && !isScanning && !isQueued && !isReady;
 
                   // Duplicate check
@@ -294,13 +276,13 @@ export const BatchReceiptScannerTable = ({
                             className={`relative group w-11 h-11 rounded-xl overflow-hidden border border-slate-200 shadow-2xs flex-shrink-0 bg-slate-100 flex items-center justify-center ${
                               item.preview ? 'cursor-pointer hover:border-indigo-400' : ''
                             }`}
-                            title={item.preview ? 'Click to inspect original screenshot' : 'Manual entry'}
+                            title={item.preview ? 'Click to inspect original evidence' : 'Manual entry'}
                           >
                             {item.preview ? (
                               <>
                                 <img
                                   src={item.preview}
-                                  alt={`Screenshot ${idx + 1}`}
+                                  alt={`Receipt ${idx + 1}`}
                                   className={`w-full h-full object-cover transition-transform group-hover:scale-110 ${
                                     isScanning ? 'opacity-50 animate-pulse' : ''
                                   }`}
@@ -361,15 +343,56 @@ export const BatchReceiptScannerTable = ({
                           {isNeedsReview && !isScanning && !isQueued && (
                             <span
                               className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200"
-                              title={item.error || 'Please review highlighted fields before saving'}
+                              title={validation.reasons.join('; ')}
                             >
-                              <AlertCircle className="w-3 h-3 mr-1 text-amber-600" />
+                              <AlertCircle className="w-3 h-3 mr-1 text-amber-600 flex-shrink-0" />
                               Needs Review
                             </span>
                           )}
 
-                          {/* Duplicate alert pill */}
-                          {duplicateWarning && (
+                          {/* Document type pill */}
+                          {item.document_type && item.document_type !== 'single_receipt' && (
+                            <span className="inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">
+                              {item.document_type === 'transport_ticket' ? 'Ticket' : item.document_type === 'invoice_bill' ? 'Invoice/Bill' : item.document_type === 'statement_history' ? 'Statement' : item.document_type}
+                            </span>
+                          )}
+
+                          {/* Backend-detected duplicate pill */}
+                          {item.duplicateError && !isSaved && (
+                            <button
+                              type="button"
+                              onClick={() => onReviewDuplicate && onReviewDuplicate(item)}
+                              className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+                                item.duplicateError.reason === 'reference_match'
+                                  ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                                  : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+                              }`}
+                              title={item.duplicateError.message || 'Click to review duplicate details'}
+                            >
+                              {item.duplicateError.reason === 'reference_match' ? (
+                                <ShieldAlert className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-rose-600" />
+                              ) : (
+                                <AlertTriangle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
+                              )}
+                              <span className="truncate max-w-[110px]">
+                                {item.duplicateError.reason === 'reference_match' ? 'Duplicate Ref' : 'Duplicate Found'}
+                              </span>
+                            </button>
+                          )}
+
+                          {/* Override allowed indicator */}
+                          {item.allow_duplicate && !isSaved && !item.duplicateError && (
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200"
+                              title="Confirmed as legitimate repeated purchase — will save with override"
+                            >
+                              <Check className="w-2.5 h-2.5 mr-1 text-emerald-600 flex-shrink-0" />
+                              <span>Override Allowed</span>
+                            </span>
+                          )}
+
+                          {/* Pre-save heuristic duplicate hint (if backend duplicate error is not yet present) */}
+                          {!item.duplicateError && !item.allow_duplicate && duplicateWarning && !isSaved && (
                             <span
                               className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-rose-50 text-rose-700 border border-rose-200/80 cursor-help"
                               title={duplicateWarning}
@@ -403,23 +426,30 @@ export const BatchReceiptScannerTable = ({
                                 onChange={(e) => onUpdateItem(item.id, { merchant: e.target.value })}
                                 placeholder="Required (Store / Payee)"
                                 className={`w-full pl-8 pr-2 py-1.5 text-xs font-semibold rounded-lg border transition-all focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 ${
-                                  !hasMerchant && !isSaved
+                                  !validation.isValidMerchant && !isSaved
                                     ? 'border-amber-300 bg-amber-50/40 text-amber-950 focus:ring-amber-500'
                                     : 'border-slate-200 bg-white text-slate-900 focus:ring-indigo-500'
                                 }`}
                               />
                             </div>
-                            {!hasMerchant && !isSaved && (
+                            {item.raw_merchant && item.raw_merchant !== item.merchant && (
+                              <span className="text-[10px] text-slate-400 font-mono block truncate" title={`Verbatim OCR text: ${item.raw_merchant}`}>
+                                OCR: "{item.raw_merchant}"
+                              </span>
+                            )}
+                            {!validation.isValidMerchant && !isSaved && (
                               <div className="text-[10px] text-amber-700 font-medium flex items-center">
                                 <AlertCircle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
-                                <span className="truncate">Merchant name needs review</span>
+                                <span className="truncate" title={item.merchant_review_reason || 'Merchant name is uncertain — review extracted text'}>
+                                  {item.merchant_review_reason || 'Merchant name is uncertain — review extracted text'}
+                                </span>
                               </div>
                             )}
                           </div>
                         )}
                       </td>
 
-                      {/* 4. Amount (₹) */}
+                      {/* 4. Amount & Currency */}
                       <td className="py-3 px-3 align-middle">
                         {isQueued ? (
                           <div className="h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center px-2.5 text-slate-400 italic text-[11px]">
@@ -428,14 +458,23 @@ export const BatchReceiptScannerTable = ({
                         ) : isScanning ? (
                           <div className="h-8 rounded-lg bg-amber-50/50 border border-amber-100 flex items-center px-2.5 space-x-1 text-amber-700 text-[11px] animate-pulse">
                             <Loader2 className="w-3 h-3 animate-spin flex-shrink-0" />
-                            <span>Detecting ₹...</span>
+                            <span>Detecting amount...</span>
                           </div>
                         ) : (
                           <div className="space-y-1">
-                            <div className="relative">
-                              <span className="absolute left-2.5 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-xs">
-                                ₹
-                              </span>
+                            <div className="relative flex items-center">
+                              {item.currency && item.currency !== 'INR' ? (
+                                <span
+                                  className="absolute left-2 text-[10px] font-extrabold text-amber-800 bg-amber-100 px-1 py-0.2 rounded border border-amber-300"
+                                  title={`Detected foreign currency: ${item.currency}`}
+                                >
+                                  {item.currency}
+                                </span>
+                              ) : (
+                                <span className="absolute left-2.5 font-bold text-slate-400 text-xs pointer-events-none">
+                                  ₹
+                                </span>
+                              )}
                               <input
                                 type="number"
                                 step="0.01"
@@ -444,17 +483,55 @@ export const BatchReceiptScannerTable = ({
                                 disabled={isSaved}
                                 onChange={(e) => onUpdateItem(item.id, { amount: e.target.value })}
                                 placeholder="0.00"
-                                className={`w-full pl-6 pr-2 py-1.5 text-xs font-bold rounded-lg border transition-all focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 ${
-                                  !hasValidAmount && !isSaved
+                                className={`w-full ${item.currency && item.currency !== 'INR' ? 'pl-11' : 'pl-6'} pr-2 py-1.5 text-xs font-bold rounded-lg border transition-all focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 ${
+                                  (!validation.isValidAmount || !validation.isSafeCurrency) && !isSaved
                                     ? 'border-amber-300 bg-amber-50/40 text-amber-950 focus:ring-amber-500'
                                     : 'border-slate-200 bg-white text-slate-900 focus:ring-indigo-500'
                                 }`}
                               />
                             </div>
-                            {!hasValidAmount && !isSaved && (
+
+                            {/* Raw extracted amount hint */}
+                            {item.raw_amount && String(item.raw_amount).trim() !== String(item.amount).trim() && (
+                              <span className="text-[10px] text-slate-400 font-mono block truncate" title={`Raw amount on document: ${item.raw_amount}`}>
+                                Raw: {item.raw_amount}
+                              </span>
+                            )}
+
+                            {/* Foreign currency guard & INR conversion prompt */}
+                            {!validation.isSafeCurrency && !isSaved && (
+                              <div className="text-[10px] text-amber-800 bg-amber-50/90 p-1.5 rounded-lg border border-amber-200 space-y-1">
+                                <div className="flex items-start">
+                                  <AlertCircle className="w-3 h-3 mr-1 text-amber-600 flex-shrink-0 mt-0.5" />
+                                  <span className="leading-tight">
+                                    {item.currency_review_reason || `Currency detected as ${item.currency} — this application stores INR only.`}
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const inrVal = window.prompt(
+                                      `Enter INR equivalent for ${item.currency} ${item.amount || ''}:`,
+                                      item.amount || ''
+                                    );
+                                    if (inrVal && !isNaN(parseFloat(inrVal)) && parseFloat(inrVal) > 0) {
+                                      onUpdateItem(item.id, { currency: 'INR', amount: String(parseFloat(inrVal)) });
+                                    }
+                                  }}
+                                  className="text-[10px] font-bold text-indigo-700 hover:text-indigo-900 underline cursor-pointer block"
+                                >
+                                  Convert / Enter INR Equivalent
+                                </button>
+                              </div>
+                            )}
+
+                            {/* Unreadable or zero amount warning */}
+                            {!validation.isValidAmount && !isSaved && (
                               <div className="text-[10px] text-amber-700 font-medium flex items-center">
                                 <AlertCircle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
-                                <span className="truncate">Amount not confidently detected</span>
+                                <span className="truncate" title={item.amount_review_reason || 'Amount could not be read — enter the amount manually'}>
+                                  {item.amount_review_reason || 'Amount could not be read — enter the amount manually'}
+                                </span>
                               </div>
                             )}
                           </div>
@@ -473,20 +550,28 @@ export const BatchReceiptScannerTable = ({
                             <span>Categorizing...</span>
                           </div>
                         ) : (
-                          <select
-                            value={item.category || 'Food & Dining'}
-                            disabled={isSaved}
-                            onChange={(e) => onUpdateItem(item.id, { category: e.target.value })}
-                            className={`w-full py-1.5 px-2 text-xs font-semibold rounded-lg border focus:outline-hidden focus:ring-2 focus:ring-indigo-500 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
-                              CATEGORY_COLORS[item.category] || 'bg-white text-slate-800 border-slate-200'
-                            }`}
-                          >
-                            {CATEGORIES.map((cat) => (
-                              <option key={cat} value={cat} className="bg-white text-slate-800 font-medium">
-                                {cat}
-                              </option>
-                            ))}
-                          </select>
+                          <div className="space-y-1">
+                            <select
+                              value={item.category || 'Miscellaneous'}
+                              disabled={isSaved}
+                              onChange={(e) => onUpdateItem(item.id, { category: e.target.value })}
+                              className={`w-full py-1.5 px-2 text-xs font-semibold rounded-lg border focus:outline-hidden focus:ring-2 focus:ring-indigo-500 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                                CATEGORY_COLORS[item.category] || 'bg-white text-slate-800 border-slate-200'
+                              }`}
+                            >
+                              {CATEGORIES.map((cat) => (
+                                <option key={cat} value={cat} className="bg-white text-slate-800 font-medium">
+                                  {cat}
+                                </option>
+                              ))}
+                            </select>
+                            {!validation.isValidCategory && !isSaved && (
+                              <div className="text-[10px] text-amber-700 font-medium flex items-center">
+                                <AlertCircle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
+                                <span className="truncate">Please confirm category</span>
+                              </div>
+                            )}
+                          </div>
                         )}
                       </td>
 
@@ -509,24 +594,61 @@ export const BatchReceiptScannerTable = ({
                               disabled={isSaved}
                               onChange={(e) => onUpdateItem(item.id, { expense_date: e.target.value })}
                               className={`w-full py-1.5 px-2 text-xs font-medium rounded-lg border transition-all focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 cursor-pointer ${
-                                !hasValidDate && !isSaved
+                                !validation.isValidDate && !isSaved
                                   ? 'border-amber-300 bg-amber-50/40 text-amber-950 focus:ring-amber-500'
                                   : 'border-slate-200 bg-white text-slate-700 focus:ring-indigo-500'
                               }`}
                             />
-                            {!hasValidDate && !isSaved && (
-                              <div className="text-[10px] text-amber-700 font-medium flex items-center">
-                                <AlertCircle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
-                                <span className="truncate" title={item.date_review_reason || 'Date unclear — please confirm'}>
-                                  {item.date_review_reason || 'Date unclear — please confirm'}
-                                </span>
-                              </div>
+
+                            {/* Raw extracted date hint */}
+                            {item.raw_date && item.raw_date !== item.expense_date && (
+                              <span className="text-[10px] text-slate-400 font-mono block truncate" title={`Verbatim date on document: ${item.raw_date}`}>
+                                Raw: "{item.raw_date}"
+                              </span>
+                            )}
+
+                            {/* Date uncertainty warnings & confirmation buttons */}
+                            {!validation.isValidDate && !isSaved && (
+                              item.date_status === 'inferred_year' ? (
+                                <div className="text-[10px] text-amber-800 bg-amber-50/90 p-1.5 rounded-lg border border-amber-200 flex items-center justify-between gap-1">
+                                  <span className="truncate leading-tight" title={item.date_review_reason}>
+                                    Year inferred ({item.expense_date?.slice(0, 4) || '2026'}) — confirm year
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => onUpdateItem(item.id, { is_date_confirmed: true, date_status: 'confirmed' })}
+                                    className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold text-[9px] flex-shrink-0 cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                </div>
+                              ) : item.date_status === 'ambiguous' ? (
+                                <div className="text-[10px] text-amber-800 bg-amber-50/90 p-1.5 rounded-lg border border-amber-200 flex items-center justify-between gap-1">
+                                  <span className="truncate leading-tight" title={item.date_review_reason}>
+                                    Date is ambiguous — confirm date
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => onUpdateItem(item.id, { is_date_confirmed: true, date_status: 'confirmed' })}
+                                    className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold text-[9px] flex-shrink-0 cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="text-[10px] text-amber-700 font-medium flex items-center">
+                                  <AlertCircle className="w-2.5 h-2.5 mr-1 flex-shrink-0 text-amber-600" />
+                                  <span className="truncate" title={item.date_review_reason || 'Date not found — enter the transaction date'}>
+                                    {item.date_review_reason || 'Date not found — enter the transaction date'}
+                                  </span>
+                                </div>
+                              )
                             )}
                           </div>
                         )}
                       </td>
 
-                      {/* 7. Notes & Ref ID */}
+                      {/* 7. Notes, Ref ID & Payment Status */}
                       <td className="py-3 px-3 align-middle">
                         {isQueued ? (
                           <div className="h-8 rounded-lg bg-slate-100 border border-slate-200 flex items-center px-2.5 text-slate-400 italic text-[11px]">
@@ -552,6 +674,25 @@ export const BatchReceiptScannerTable = ({
                                 Ref: {item.reference_id}
                               </span>
                             )}
+                            {/* Payment status alert (e.g. unpaid bill, quote, pending) */}
+                            {!validation.isValidPaymentStatus && !isSaved && (
+                              <div className="text-[10px] text-amber-800 bg-amber-50/90 p-1.5 rounded-lg border border-amber-200 flex items-center justify-between gap-1">
+                                <div className="flex items-center min-w-0">
+                                  <AlertCircle className="w-3 h-3 mr-1 text-amber-600 flex-shrink-0" />
+                                  <span className="truncate leading-tight" title={item.payment_review_reason}>
+                                    Status: {item.payment_status} (unpaid)
+                                  </span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateItem(item.id, { payment_status: 'paid', is_payment_confirmed: true })}
+                                  className="px-2 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white font-bold text-[9px] flex-shrink-0 cursor-pointer"
+                                  title="Confirm payment completed"
+                                >
+                                  Mark Paid
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
                       </td>
@@ -569,10 +710,10 @@ export const BatchReceiptScannerTable = ({
                               <button
                                 type="button"
                                 onClick={() => onSaveItem(item.id)}
-                                disabled={isSaving || !hasMerchant || !hasValidAmount || !hasValidDate}
+                                disabled={isSaving || !validation.isReady}
                                 title={
-                                  !hasMerchant || !hasValidAmount || !hasValidDate
-                                    ? 'Confirm merchant, amount, and date before saving'
+                                  !validation.isReady
+                                    ? validation.reasons.join('; ')
                                     : 'Save this single expense'
                                 }
                                 className="inline-flex items-center px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed shadow-xs transition-all cursor-pointer"
@@ -659,7 +800,7 @@ export const BatchReceiptScannerTable = ({
         )}
       </div>
 
-      {/* Lightbox Modal for Receipt Full Preview */}
+      {/* Lightbox Modal for Receipt Full Preview & Evidence Inspection */}
       {lightboxItem && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in duration-200">
           <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] overflow-hidden shadow-2xl flex flex-col border border-slate-200">
@@ -667,11 +808,16 @@ export const BatchReceiptScannerTable = ({
             <div className="p-4 border-b border-slate-200 flex items-center justify-between bg-slate-50">
               <div className="flex items-center space-x-2">
                 <h3 className="text-sm font-bold text-slate-900">
-                  {lightboxItem.fileName || 'Original Screenshot'}
+                  {lightboxItem.fileName || 'Original Document Evidence'}
                 </h3>
                 {lightboxItem.totalFromImage > 1 && (
                   <span className="text-[11px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded-full">
                     Transaction {lightboxItem.itemIndex} of {lightboxItem.totalFromImage}
+                  </span>
+                )}
+                {lightboxItem.document_type && (
+                  <span className="text-[11px] font-semibold text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full capitalize">
+                    {lightboxItem.document_type.replace('_', ' ')}
                   </span>
                 )}
               </div>
@@ -687,17 +833,24 @@ export const BatchReceiptScannerTable = ({
             {/* Modal Body */}
             <div className="p-4 overflow-y-auto flex flex-col md:flex-row gap-4 items-center justify-center">
               <div className="max-w-md w-full bg-slate-100 rounded-xl overflow-hidden border border-slate-200 flex items-center justify-center">
-                <img
-                  src={lightboxItem.preview}
-                  alt="Original receipt"
-                  className="max-h-[60vh] w-auto object-contain"
-                />
+                {lightboxItem.preview ? (
+                  <img
+                    src={lightboxItem.preview}
+                    alt="Original receipt"
+                    className="max-h-[60vh] w-auto object-contain"
+                  />
+                ) : (
+                  <div className="p-12 text-slate-400 text-center">
+                    <FileText className="w-12 h-12 mx-auto mb-2 text-slate-300" />
+                    <p className="text-xs">No image preview (manual entry)</p>
+                  </div>
+                )}
               </div>
 
               {/* Data Summary Card beside image */}
               <div className="flex-1 w-full space-y-3 bg-slate-50 p-4 rounded-xl border border-slate-200 text-xs">
                 <h4 className="font-bold text-slate-800 text-sm border-b border-slate-200 pb-2">
-                  Transaction Details
+                  Extracted Financial Evidence
                 </h4>
                 <div className="space-y-2">
                   <div>
@@ -705,15 +858,56 @@ export const BatchReceiptScannerTable = ({
                     <span className="text-sm font-bold text-slate-900">
                       {lightboxItem.merchant || '—'}
                     </span>
+                    {lightboxItem.raw_merchant && lightboxItem.raw_merchant !== lightboxItem.merchant && (
+                      <span className="text-[10px] text-slate-400 font-mono block">
+                        Raw OCR: "{lightboxItem.raw_merchant}"
+                      </span>
+                    )}
                   </div>
+
                   <div>
-                    <span className="text-slate-500 font-medium block">Amount:</span>
+                    <span className="text-slate-500 font-medium block">Amount & Currency:</span>
                     <span className="text-base font-extrabold text-emerald-600">
-                      ₹{parseFloat(lightboxItem.amount || 0).toLocaleString('en-IN', {
+                      {lightboxItem.currency && lightboxItem.currency !== 'INR' ? `${lightboxItem.currency} ` : '₹'}
+                      {parseFloat(lightboxItem.amount || 0).toLocaleString('en-IN', {
                         minimumFractionDigits: 2,
                       })}
                     </span>
+                    {lightboxItem.raw_amount && (
+                      <span className="text-[10px] text-slate-400 font-mono block">
+                        Raw text: {lightboxItem.raw_amount}
+                      </span>
+                    )}
                   </div>
+
+                  {/* Subtotal & Tax breakdown if available */}
+                  {(lightboxItem.subtotal !== null || lightboxItem.tax !== null) && (
+                    <div className="bg-white p-2 rounded-lg border border-slate-200 text-[11px] space-y-1">
+                      {lightboxItem.subtotal !== null && (
+                        <div className="flex justify-between text-slate-600">
+                          <span>Subtotal:</span>
+                          <span className="font-semibold">₹{lightboxItem.subtotal}</span>
+                        </div>
+                      )}
+                      {lightboxItem.tax !== null && (
+                        <div className="flex justify-between text-slate-600">
+                          <span>Tax:</span>
+                          <span className="font-semibold">₹{lightboxItem.tax}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Line items summary if available */}
+                  {lightboxItem.line_items_summary && (
+                    <div>
+                      <span className="text-slate-500 font-medium block">Items Summary:</span>
+                      <span className="text-slate-700 font-medium">
+                        {lightboxItem.line_items_summary}
+                      </span>
+                    </div>
+                  )}
+
                   <div>
                     <span className="text-slate-500 font-medium block">Category:</span>
                     <span
@@ -721,19 +915,29 @@ export const BatchReceiptScannerTable = ({
                         CATEGORY_COLORS[lightboxItem.category] || 'bg-slate-200'
                       }`}
                     >
-                      {lightboxItem.category || 'Food & Dining'}
+                      {lightboxItem.category || 'Miscellaneous'}
                     </span>
                   </div>
+
                   <div>
                     <span className="text-slate-500 font-medium block">Date:</span>
                     <span className="text-slate-800 font-medium">
                       {lightboxItem.expense_date || '—'}
                     </span>
+                    {lightboxItem.raw_date && (
+                      <span className="text-[10px] text-slate-400 font-mono block">
+                        Raw date: "{lightboxItem.raw_date}"
+                      </span>
+                    )}
                   </div>
+
                   <div>
-                    <span className="text-slate-500 font-medium block">Notes:</span>
-                    <span className="text-slate-700">{lightboxItem.notes || 'None'}</span>
+                    <span className="text-slate-500 font-medium block">Payment Status:</span>
+                    <span className="font-semibold text-slate-800 capitalize">
+                      {lightboxItem.payment_status || 'paid'}
+                    </span>
                   </div>
+
                   {lightboxItem.reference_id && (
                     <div>
                       <span className="text-slate-500 font-medium block">Reference ID:</span>
@@ -742,6 +946,7 @@ export const BatchReceiptScannerTable = ({
                       </span>
                     </div>
                   )}
+
                   <div>
                     <span className="text-slate-500 font-medium block">Review Status:</span>
                     <span className="font-bold uppercase tracking-wider text-[10px] text-indigo-700">

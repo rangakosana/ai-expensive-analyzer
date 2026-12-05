@@ -357,6 +357,7 @@ export const ExpenseListPage = () => {
         expenses={expenses}
         loading={loading}
         onDelete={handleDeleteExpense}
+        onExpenseUpdated={fetchExpenses}
         showActions={true}
       />
     </div>
