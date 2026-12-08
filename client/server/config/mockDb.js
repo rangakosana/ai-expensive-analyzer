@@ -37,6 +37,7 @@ export class MockDatabase {
         this.expense_splits = Array.isArray(data.expense_splits) ? data.expense_splits : [];
         this.ai_insights = Array.isArray(data.ai_insights) ? data.ai_insights : [];
         this.budgets = Array.isArray(data.budgets) ? data.budgets : [];
+        this.refresh_tokens = Array.isArray(data.refresh_tokens) ? data.refresh_tokens : [];
 
         if (this.users.length === 0) {
           this.seedDefaultData();
@@ -65,6 +66,7 @@ export class MockDatabase {
         expense_splits: this.expense_splits,
         ai_insights: this.ai_insights,
         budgets: this.budgets,
+        refresh_tokens: this.refresh_tokens,
       };
       fs.writeFileSync(DB_FILE_PATH, JSON.stringify(data, null, 2), 'utf-8');
     } catch (err) {
@@ -156,6 +158,7 @@ export class MockDatabase {
         replaced_by_token_hash: null,
       };
       this.refresh_tokens.push(record);
+      this.saveToDisk();
       return { rows: [record], rowCount: 1 };
     }
 
@@ -172,6 +175,9 @@ export class MockDatabase {
           count++;
         }
       }
+      if (count > 0) {
+        this.saveToDisk();
+      }
       return { rows: [], rowCount: count };
     }
 
@@ -180,6 +186,7 @@ export class MockDatabase {
       if (record) {
         record.revoked_at = new Date().toISOString();
         record.replaced_by_token_hash = params[0];
+        this.saveToDisk();
         return { rows: [record], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
@@ -189,6 +196,7 @@ export class MockDatabase {
       const record = this.refresh_tokens.find((t) => t.token_hash === params[0]);
       if (record) {
         record.revoked_at = new Date().toISOString();
+        this.saveToDisk();
         return { rows: [record], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };
@@ -198,6 +206,7 @@ export class MockDatabase {
       const record = this.refresh_tokens.find((t) => t.id === params[0]);
       if (record) {
         record.revoked_at = new Date().toISOString();
+        this.saveToDisk();
         return { rows: [record], rowCount: 1 };
       }
       return { rows: [], rowCount: 0 };

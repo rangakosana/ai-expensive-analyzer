@@ -21,21 +21,66 @@ api.interceptors.request.use(
   (error) => Promise.reject(error)
 );
 
-// Response interceptor: Handle 401 with concurrency-safe silent refresh
-let isRefreshing = false;
-let failedQueue = [];
-
-const processQueue = (error, token = null) => {
-  failedQueue.forEach((prom) => {
-    if (error) {
-      prom.reject(error);
-    } else {
-      prom.resolve(token);
-    }
-  });
-  failedQueue = [];
+export const isAuthFailureError = (error) => {
+  const status = error?.response?.status;
+  return status === 401 || status === 403;
 };
 
+const clearStoredAuth = () => {
+  localStorage.removeItem('token');
+  localStorage.removeItem('user');
+  delete api.defaults.headers.common['Authorization'];
+};
+
+// Single-flight refresh promise shared by the 401 interceptor and authService.refreshToken()
+let refreshPromise = null;
+
+export const refreshAccessToken = () => {
+  if (refreshPromise) {
+    return refreshPromise;
+  }
+
+  refreshPromise = api
+    .post('/auth/refresh')
+    .then((refreshResponse) => {
+      const newToken = refreshResponse.data?.token;
+      if (!newToken) {
+        throw new Error('Refresh response missing access token');
+      }
+
+      localStorage.setItem('token', newToken);
+      if (refreshResponse.data?.user) {
+        localStorage.setItem('user', JSON.stringify(refreshResponse.data.user));
+      }
+      api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('auth:token-refreshed', {
+            detail: { token: newToken, user: refreshResponse.data?.user || null },
+          })
+        );
+      }
+
+      return refreshResponse;
+    })
+    .catch((refreshErr) => {
+      if (isAuthFailureError(refreshErr)) {
+        clearStoredAuth();
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('auth:session-expired'));
+        }
+      }
+      return Promise.reject(refreshErr);
+    })
+    .finally(() => {
+      refreshPromise = null;
+    });
+
+  return refreshPromise;
+};
+
+// Response interceptor: Handle 401 with single-flight silent refresh
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -55,53 +100,28 @@ api.interceptors.response.use(
         return Promise.reject(error);
       }
 
-      if (isRefreshing) {
-        // Queue concurrent requests while a refresh is in-flight
-        return new Promise((resolve, reject) => {
-          failedQueue.push({ resolve, reject });
-        })
-          .then((newToken) => {
-            originalRequest.headers.Authorization = `Bearer ${newToken}`;
-            return api(originalRequest);
-          })
-          .catch((err) => Promise.reject(err));
-      }
-
       originalRequest._retry = true;
-      isRefreshing = true;
 
       try {
-        const refreshResponse = await api.post('/auth/refresh');
+        const refreshResponse = await refreshAccessToken();
         const newToken = refreshResponse.data.token;
-
-        localStorage.setItem('token', newToken);
-        api.defaults.headers.common['Authorization'] = `Bearer ${newToken}`;
         originalRequest.headers.Authorization = `Bearer ${newToken}`;
-
-        processQueue(null, newToken);
-
         return api(originalRequest);
       } catch (refreshErr) {
-        processQueue(refreshErr, null);
+        if (isAuthFailureError(refreshErr) && typeof window !== 'undefined') {
+          const currentPath = window.location.pathname;
+          const isPublicPath =
+            currentPath === '/login' ||
+            currentPath === '/register' ||
+            currentPath === '/' ||
+            currentPath === '/welcome' ||
+            currentPath === '/landing';
 
-        localStorage.removeItem('token');
-        localStorage.removeItem('user');
-
-        const currentPath = window.location.pathname;
-        const isPublicPath =
-          currentPath === '/login' ||
-          currentPath === '/register' ||
-          currentPath === '/' ||
-          currentPath === '/welcome' ||
-          currentPath === '/landing';
-
-        if (!isPublicPath) {
-          window.location.href = '/login';
+          if (!isPublicPath) {
+            window.location.href = '/login';
+          }
         }
-
         return Promise.reject(refreshErr);
-      } finally {
-        isRefreshing = false;
       }
     }
 
@@ -113,8 +133,14 @@ api.interceptors.response.use(
 export const authService = {
   login: (credentials) => api.post('/auth/login', credentials),
   register: (userData) => api.post('/auth/register', userData),
-  refreshToken: () => api.post('/auth/refresh'),
-  logout: () => api.post('/auth/logout'),
+  refreshToken: () => refreshAccessToken(),
+  logout: async () => {
+    try {
+      return await api.post('/auth/logout');
+    } finally {
+      clearStoredAuth();
+    }
+  },
   getMe: () => api.get('/auth/me'),
 };
 
